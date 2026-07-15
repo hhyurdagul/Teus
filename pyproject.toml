@@ -3,13 +3,14 @@ name = "teus"
 version = "0.1.0"
 description = "Water flood forecasting pipeline"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.13"
 dependencies = [
   "altair[all]>=6.0.0",
   "fastexcel>=0.19.0",
   "google-genai>=1.63.0",
   "marimo[recommended]>=0.19.6",
   "matplotlib>=3.10.8",
+  "mlflow>=3.14.0",
   "mlforecast>=1.0.2",
   "neuralforecast>=3.1.4",
   "polars>=1.37.1",
