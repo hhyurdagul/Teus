@@ -23,3 +23,6 @@ dependencies = [
 
 [tool.marimo.runtime]
 output_max_bytes = 100_000_000
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
