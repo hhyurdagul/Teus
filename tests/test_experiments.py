@@ -10,10 +10,10 @@ from teus.detect_discharge_times import build_peak_date_ranges
 from teus.experiments import (
     FittedTorchModel,
     TorchTrainingConfig,
-    run_experiment,
     run_ml_experiment,
     run_torch_experiment,
 )
+from teus.experiments.runner import _metric_row
 from teus.forecasting import TorchModelRegistry
 
 
@@ -48,6 +48,31 @@ def event_frame() -> pl.DataFrame:
     )
 
 
+def test_metric_row_computes_mape_only_above_discharge_threshold() -> None:
+    row = _metric_row(
+        scope="event",
+        backtest_id=1,
+        actual=np.array([1.0, 10.0, 20.0]),
+        predicted=np.array([2.0, 8.0, 25.0]),
+        discharge_threshold=9.0,
+    )
+
+    assert row["mape"] == pytest.approx(22.5)
+    assert row["mape_count"] == 2
+    assert row["discharge_threshold"] == 9.0
+
+
+def test_metric_row_rejects_scope_without_extreme_discharge() -> None:
+    with pytest.raises(ValueError, match="above the discharge threshold"):
+        _metric_row(
+            scope="event",
+            backtest_id=1,
+            actual=np.array([1.0, 2.0]),
+            predicted=np.array([1.5, 2.5]),
+            discharge_threshold=3.0,
+        )
+
+
 def test_peak_ranges_are_unlimited_non_overlapping_and_chronological() -> None:
     df = event_frame().with_columns(
         pl.when(pl.int_range(pl.len()) == 5 * 24 + 12)
@@ -66,13 +91,14 @@ def test_peak_ranges_are_unlimited_non_overlapping_and_chronological() -> None:
 
 def test_run_experiment_selects_latest_event_not_largest() -> None:
     estimator = LinearRegression()
-    result = run_experiment(
+    result = run_ml_experiment(
         model=estimator,
         data=event_frame(),
         history=24,
         horizon=24,
         backtest_count=1,
         peak_quantile=0.98,
+        artifacts=None,
     )
 
     assert result.events.height == 1
@@ -80,19 +106,38 @@ def test_run_experiment_selects_latest_event_not_largest() -> None:
     assert result.predictions.height == 24
     assert result.predictions["step"].to_list() == list(range(1, 25))
     assert result.metrics["scope"].to_list() == ["event", "overall"]
+    assert result.metrics.columns == [
+        "scope",
+        "backtest_id",
+        "mae",
+        "rmse",
+        "r2",
+        "mape",
+        "mape_count",
+        "discharge_threshold",
+    ]
+    threshold = float(event_frame()["Debi"].quantile(0.98))
+    assert result.metrics["discharge_threshold"].to_list() == [threshold, threshold]
+    qualifying = result.predictions.filter(pl.col("actual") > threshold)
+    expected_mape = qualifying.select(
+        ((pl.col("actual") - pl.col("predicted")).abs() / pl.col("actual")).mean() * 100
+    ).item()
+    assert result.metrics[0, "mape"] == pytest.approx(expected_mape)
+    assert result.metrics[0, "mape_count"] == qualifying.height
     assert len(result.models) == 1
     assert hasattr(result.models[0], "coef_")
     assert not hasattr(estimator, "coef_")
 
 
 def test_multiple_events_use_expanding_training_windows() -> None:
-    result = run_experiment(
+    result = run_ml_experiment(
         model=LinearRegression(),
         data=event_frame(),
         history=24,
         horizon=24,
         backtest_count=2,
         peak_quantile=0.98,
+        artifacts=None,
         covariate_cols=(),
     )
 
@@ -103,29 +148,54 @@ def test_multiple_events_use_expanding_training_windows() -> None:
     assert result.metrics.height == 3
 
 
-def test_run_experiment_rejects_invalid_horizon_and_event_count() -> None:
+def test_run_experiment_rejects_invalid_horizon() -> None:
     with pytest.raises(ValueError, match="multiple of 24"):
-        run_experiment(
-            model=LinearRegression(), data=event_frame(), history=24, horizon=12
-        )
-    with pytest.raises(ValueError, match="only 2"):
-        run_experiment(
+        run_ml_experiment(
             model=LinearRegression(),
             data=event_frame(),
             history=24,
+            horizon=12,
+            artifacts=None,
+        )
+
+
+def test_backtest_count_caps_at_all_qualifying_events() -> None:
+    result = run_ml_experiment(
+        model=LinearRegression(),
+        data=event_frame(),
+        history=24,
+        horizon=24,
+        backtest_count=50,
+        peak_quantile=0.98,
+        covariate_cols=(),
+        artifacts=None,
+    )
+
+    assert result.events.height == 2
+    assert result.events["peak_value"].to_list() == [100.0, 50.0]
+    assert result.predictions.height == 2 * 24
+    assert len(result.models) == 2
+    assert result.metrics.height == 3
+
+
+def test_runner_rejects_data_without_any_qualifying_event() -> None:
+    data = event_frame().with_columns(pl.lit(1.0).alias("Debi"))
+
+    with pytest.raises(ValueError, match="No qualifying events"):
+        run_ml_experiment(
+            model=LinearRegression(),
+            data=data,
+            history=24,
             horizon=24,
-            backtest_count=3,
+            backtest_count=50,
             peak_quantile=0.98,
+            artifacts=None,
         )
 
 
 def test_run_experiment_rejects_non_polars_data() -> None:
     with pytest.raises(TypeError, match="Polars DataFrame"):
-        run_experiment(model=LinearRegression(), data="river")
-
-
-def test_run_experiment_is_the_backward_compatible_ml_alias() -> None:
-    assert run_experiment is run_ml_experiment
+        run_ml_experiment(model=LinearRegression(), data="river", artifacts=None)
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -143,6 +213,7 @@ def test_ml_runner_reports_event_progress_when_enabled(
         backtest_count=1,
         peak_quantile=0.98,
         progress=enabled,
+        artifacts=None,
     )
 
     event_progress = RecordingProgress.instances[0]
@@ -183,6 +254,7 @@ def test_torch_models_use_the_shared_event_result_pipeline(model_name: str) -> N
         horizon=24,
         backtest_count=1,
         peak_quantile=0.98,
+        artifacts=None,
     )
 
     assert result.events.height == 1
@@ -220,12 +292,14 @@ def test_torch_runner_supports_target_only_data() -> None:
         data=event_frame(),
         history=24,
         horizon=24,
-        backtest_count=1,
+        backtest_count=50,
         peak_quantile=0.98,
         covariate_cols=(),
+        artifacts=None,
     )
 
-    assert result.predictions.height == 24
+    assert result.events.height == 2
+    assert result.predictions.height == 48
     assert np.isfinite(result.predictions["predicted"].to_numpy()).all()
 
 
@@ -251,6 +325,7 @@ def test_torch_runner_reports_model_named_event_progress(
         horizon=24,
         backtest_count=1,
         peak_quantile=0.98,
+        artifacts=None,
     )
 
     event_progress = RecordingProgress.instances[0]

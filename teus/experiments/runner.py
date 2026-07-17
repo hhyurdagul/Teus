@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Generic, Sequence, TypeVar, cast
 
@@ -20,6 +20,7 @@ from teus.forecasting import (
 )
 
 from .torch_training import FittedTorchModel, TorchTrainingConfig, train_torch_model
+from .artifacts import ArtifactConfig, ArtifactStore, RunArtifacts
 
 
 TModel = TypeVar("TModel")
@@ -33,6 +34,7 @@ class ExperimentResult(Generic[TModel]):
     events: pl.DataFrame
     predictions: pl.DataFrame
     metrics: pl.DataFrame
+    artifacts: RunArtifacts | None = None
 
 
 FitPredict = Callable[[pl.DataFrame, pl.DataFrame], tuple[TModel, np.ndarray, int]]
@@ -119,12 +121,12 @@ def _select_events(
             }
         )
 
-    if len(eligible) < backtest_count:
+    if not eligible:
         raise ValueError(
-            f"Requested {backtest_count} backtests, but only {len(eligible)} "
-            "qualifying events have enough training and forecast data."
+            "No qualifying events exceed the discharge threshold with enough "
+            "history and complete forecast data."
         )
-    return eligible[-backtest_count:]
+    return eligible[-min(backtest_count, len(eligible)) :]
 
 
 def _metric_row(
@@ -133,13 +135,32 @@ def _metric_row(
     backtest_id: int | None,
     actual: np.ndarray,
     predicted: np.ndarray,
+    discharge_threshold: float,
 ) -> dict[str, object]:
+    extreme_mask = actual > discharge_threshold
+    mape_count = int(extreme_mask.sum())
+    if not mape_count:
+        raise ValueError(
+            f"The {scope} metric scope has no observations above the discharge "
+            f"threshold ({discharge_threshold})."
+        )
+    mape = float(
+        np.mean(
+            np.abs(
+                (actual[extreme_mask] - predicted[extreme_mask]) / actual[extreme_mask]
+            )
+        )
+        * 100
+    )
     return {
         "scope": scope,
         "backtest_id": backtest_id,
         "mae": float(mean_absolute_error(actual, predicted)),
         "rmse": float(mean_squared_error(actual, predicted) ** 0.5),
         "r2": float(r2_score(actual, predicted)),
+        "mape": mape,
+        "mape_count": mape_count,
+        "discharge_threshold": discharge_threshold,
     }
 
 
@@ -150,6 +171,7 @@ def _execute_backtests(
     horizon: int,
     time_col: str,
     target_col: str,
+    discharge_threshold: float,
     fit_predict: FitPredict[TModel],
     progress: bool,
     progress_description: str,
@@ -217,6 +239,7 @@ def _execute_backtests(
                 backtest_id=backtest_id,
                 actual=actual,
                 predicted=predicted,
+                discharge_threshold=discharge_threshold,
             )
         )
 
@@ -232,6 +255,7 @@ def _execute_backtests(
             backtest_id=None,
             actual=all_actual,
             predicted=all_predicted,
+            discharge_threshold=discharge_threshold,
         )
     )
 
@@ -255,6 +279,7 @@ def run_ml_experiment(
     covariate_cols: Sequence[str] = ("Yagis",),
     peak_quantile: float = 0.99,
     progress: bool = True,
+    artifacts: ArtifactConfig | None = ArtifactConfig(),
 ) -> ExperimentResult[Any]:
     """Run recursive sklearn forecasts over the newest qualifying events."""
 
@@ -278,7 +303,11 @@ def run_ml_experiment(
         target_col=target_col,
         peak_quantile=peak_quantile,
     )
+    artifact_store = ArtifactStore(artifacts) if artifacts is not None else None
+    if artifact_store is not None:
+        artifact_store.prepare()
     feature_columns = (target_col, *covariates)
+    discharge_threshold = float(data[target_col].quantile(peak_quantile))
 
     def fit_predict(
         train_df: pl.DataFrame, forecast_df: pl.DataFrame
@@ -310,16 +339,42 @@ def run_ml_experiment(
         )
         return fitted, predicted, windows.targets.size
 
-    return _execute_backtests(
+    result = _execute_backtests(
         data=data,
         selected=selected,
         horizon=horizon,
         time_col=time_col,
         target_col=target_col,
+        discharge_threshold=discharge_threshold,
         fit_predict=fit_predict,
         progress=progress,
         progress_description="ML event backtests",
     )
+    if artifact_store is None:
+        return result
+    run_artifacts = artifact_store.archive_run(
+        result=result,
+        data=data,
+        family="ml",
+        model_name=type(model).__name__,
+        model_hyperparameters=(
+            model.get_params(deep=True) if hasattr(model, "get_params") else {}
+        ),
+        training_hyperparameters=None,
+        run_parameters={
+            "history": history,
+            "horizon": horizon,
+            "backtest_count": backtest_count,
+            "requested_backtest_count": backtest_count,
+            "actual_backtest_count": len(selected),
+            "time_col": time_col,
+            "target_col": target_col,
+            "covariate_cols": covariates,
+            "peak_quantile": peak_quantile,
+            "progress": progress,
+        },
+    )
+    return replace(result, artifacts=run_artifacts)
 
 
 def run_torch_experiment(
@@ -334,6 +389,7 @@ def run_torch_experiment(
     target_col: str = "Debi",
     covariate_cols: Sequence[str] = ("Yagis",),
     peak_quantile: float = 0.99,
+    artifacts: ArtifactConfig | None = ArtifactConfig(),
 ) -> ExperimentResult[FittedTorchModel]:
     """Run direct-horizon Torch forecasts over the newest qualifying events."""
 
@@ -360,7 +416,11 @@ def run_torch_experiment(
         target_col=target_col,
         peak_quantile=peak_quantile,
     )
+    artifact_store = ArtifactStore(artifacts) if artifacts is not None else None
+    if artifact_store is not None:
+        artifact_store.prepare()
     feature_columns = (target_col, *covariates)
+    discharge_threshold = float(data[target_col].quantile(peak_quantile))
 
     def fit_predict(
         train_df: pl.DataFrame, forecast_df: pl.DataFrame
@@ -387,16 +447,37 @@ def run_torch_experiment(
         predicted = fitted.forecast(history_values, future_covariates)
         return fitted, predicted, windows.targets.shape[0]
 
-    return _execute_backtests(
+    result = _execute_backtests(
         data=data,
         selected=selected,
         horizon=horizon,
         time_col=time_col,
         target_col=target_col,
+        discharge_threshold=discharge_threshold,
         fit_predict=fit_predict,
         progress=training.progress,
         progress_description=f"Torch event backtests ({model.name})",
     )
+    if artifact_store is None:
+        return result
+    run_artifacts = artifact_store.archive_run(
+        result=result,
+        data=data,
+        family="torch",
+        model_name=model.name,
+        model_hyperparameters=asdict(model),
+        training_hyperparameters=asdict(training),
+        run_parameters={
+            "history": history,
+            "horizon": horizon,
+            "backtest_count": backtest_count,
+            "requested_backtest_count": backtest_count,
+            "actual_backtest_count": len(selected),
+            "time_col": time_col,
+            "target_col": target_col,
+            "covariate_cols": covariates,
+            "peak_quantile": peak_quantile,
+        },
+    )
+    return replace(result, artifacts=run_artifacts)
 
-
-run_experiment = run_ml_experiment

@@ -16,3 +16,4 @@ models/
 reports/
 lightning_logs/
 runs/
+checkpoints/
