@@ -18,6 +18,17 @@ class AutoregressiveWindows:
     feature_columns: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class DirectForecastWindows:
+    """Multi-step samples with history, known covariates, and target horizons."""
+
+    history_values: np.ndarray
+    future_covariates: np.ndarray
+    targets: np.ndarray
+    target_times: np.ndarray
+    feature_columns: tuple[str, ...]
+
+
 def _column_contract(
     time_col: str, target_col: str, covariate_cols: Sequence[str]
 ) -> tuple[str, ...]:
@@ -63,7 +74,9 @@ def validate_time_series(
 
     values = df.select(feature_columns).to_numpy()
     if not np.isfinite(values).all():
-        raise ValueError("Target and covariate columns must contain only finite values.")
+        raise ValueError(
+            "Target and covariate columns must contain only finite values."
+        )
 
     times = df[time_col].to_list()
     if any(current <= previous for previous, current in zip(times, times[1:])):
@@ -116,6 +129,68 @@ def make_autoregressive_windows(
 
     return AutoregressiveWindows(
         features=features,
+        targets=targets,
+        target_times=target_times,
+        feature_columns=feature_columns,
+    )
+
+
+def make_direct_forecast_windows(
+    df: pl.DataFrame,
+    history: int,
+    horizon: int,
+    *,
+    time_col: str = "Tarih",
+    target_col: str = "Debi",
+    covariate_cols: Sequence[str] = ("Yagis",),
+    validate: bool = True,
+) -> DirectForecastWindows:
+    """Create direct multi-horizon samples from chronological observations."""
+
+    if history < 1:
+        raise ValueError("history must be at least 1.")
+    if horizon < 1:
+        raise ValueError("horizon must be at least 1.")
+    feature_columns = _column_contract(time_col, target_col, covariate_cols)
+    if validate:
+        validate_time_series(
+            df,
+            time_col=time_col,
+            target_col=target_col,
+            covariate_cols=covariate_cols,
+        )
+
+    minimum_rows = history + horizon
+    if df.height < minimum_rows:
+        raise ValueError(
+            f"Not enough data: need at least {minimum_rows} rows for "
+            f"history={history} and horizon={horizon}."
+        )
+
+    values = np.asarray(df.select(feature_columns).to_numpy(), dtype=np.float64)
+    times = df[time_col].to_numpy()
+    sample_count = df.height - history - horizon + 1
+    covariate_count = len(feature_columns) - 1
+    history_values = np.empty(
+        (sample_count, history, len(feature_columns)), dtype=np.float64
+    )
+    future_covariates = np.empty(
+        (sample_count, horizon, covariate_count), dtype=np.float64
+    )
+    targets = np.empty((sample_count, horizon), dtype=np.float64)
+    target_times = np.empty((sample_count, horizon), dtype=times.dtype)
+
+    for index in range(sample_count):
+        target_start = index + history
+        target_end = target_start + horizon
+        history_values[index] = values[index:target_start]
+        future_covariates[index] = values[target_start:target_end, 1:]
+        targets[index] = values[target_start:target_end, 0]
+        target_times[index] = times[target_start:target_end]
+
+    return DirectForecastWindows(
+        history_values=history_values,
+        future_covariates=future_covariates,
         targets=targets,
         target_times=target_times,
         feature_columns=feature_columns,

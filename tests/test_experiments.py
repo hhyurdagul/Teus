@@ -5,8 +5,32 @@ import polars as pl
 import pytest
 from sklearn.linear_model import LinearRegression
 
+import teus.experiments.runner as experiment_runner
 from teus.detect_discharge_times import build_peak_date_ranges
-from teus.experiments import run_experiment
+from teus.experiments import (
+    FittedTorchModel,
+    TorchTrainingConfig,
+    run_experiment,
+    run_ml_experiment,
+    run_torch_experiment,
+)
+from teus.forecasting import TorchModelRegistry
+
+
+class RecordingProgress:
+    instances: list["RecordingProgress"] = []
+
+    def __init__(self, iterable, **kwargs) -> None:
+        self.iterable = iterable
+        self.kwargs = kwargs
+        self.postfixes: list[dict[str, str]] = []
+        self.instances.append(self)
+
+    def __iter__(self):
+        return iter(self.iterable)
+
+    def set_postfix(self, **kwargs) -> None:
+        self.postfixes.append(kwargs)
 
 
 def event_frame() -> pl.DataFrame:
@@ -31,16 +55,12 @@ def test_peak_ranges_are_unlimited_non_overlapping_and_chronological() -> None:
         .otherwise(pl.col("Debi"))
         .alias("Debi")
     )
-    ranges = build_peak_date_ranges(
-        df, range_days=3, n_ranges=None, peak_quantile=0.98
-    )
+    ranges = build_peak_date_ranges(df, range_days=3, n_ranges=None, peak_quantile=0.98)
 
     assert ranges.height == 2
     assert ranges["peak_value"].to_list() == [100.0, 50.0]
     assert ranges[0, "range_end"] < ranges[1, "range_start"]
-    limited = build_peak_date_ranges(
-        df, range_days=3, n_ranges=1, peak_quantile=0.98
-    )
+    limited = build_peak_date_ranges(df, range_days=3, n_ranges=1, peak_quantile=0.98)
     assert limited[0, "peak_value"] == 100.0
 
 
@@ -102,3 +122,140 @@ def test_run_experiment_rejects_invalid_horizon_and_event_count() -> None:
 def test_run_experiment_rejects_non_polars_data() -> None:
     with pytest.raises(TypeError, match="Polars DataFrame"):
         run_experiment(model=LinearRegression(), data="river")
+
+
+def test_run_experiment_is_the_backward_compatible_ml_alias() -> None:
+    assert run_experiment is run_ml_experiment
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_ml_runner_reports_event_progress_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    RecordingProgress.instances.clear()
+    monkeypatch.setattr(experiment_runner, "tqdm", RecordingProgress, raising=False)
+
+    run_ml_experiment(
+        model=LinearRegression(),
+        data=event_frame(),
+        history=24,
+        horizon=24,
+        backtest_count=1,
+        peak_quantile=0.98,
+        progress=enabled,
+    )
+
+    event_progress = RecordingProgress.instances[0]
+    assert event_progress.kwargs == {
+        "desc": "ML event backtests",
+        "unit": "event",
+        "disable": not enabled,
+    }
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    ("attention_seq2seq", "gru", "lstm", "mlp", "seq2seq"),
+)
+def test_torch_models_use_the_shared_event_result_pipeline(model_name: str) -> None:
+    registry = TorchModelRegistry()
+    overrides = {"hidden_dim": 4}
+    if model_name != "mlp":
+        overrides["num_layers"] = 1
+    spec = registry.create(model_name, **overrides)
+    training = TorchTrainingConfig(
+        epochs=1,
+        learning_rate=0.01,
+        batch_size=32,
+        validation_fraction=0.2,
+        patience=1,
+        seed=11,
+        device="cpu",
+        progress=False,
+    )
+    data = event_frame()
+
+    result = run_torch_experiment(
+        model=spec,
+        training=training,
+        data=data,
+        history=24,
+        horizon=24,
+        backtest_count=1,
+        peak_quantile=0.98,
+    )
+
+    assert result.events.height == 1
+    assert result.events[0, "peak_value"] == 50.0
+    assert result.events[0, "train_samples"] == 145
+    assert result.predictions.columns == [
+        "backtest_id",
+        "peak_time",
+        "Tarih",
+        "step",
+        "actual",
+        "predicted",
+    ]
+    assert result.predictions.height == 24
+    assert result.metrics["scope"].to_list() == ["event", "overall"]
+    assert np.isfinite(result.predictions["predicted"].to_numpy()).all()
+    assert np.isfinite(result.metrics.select("mae", "rmse", "r2").to_numpy()).all()
+    assert len(result.models) == 1
+    assert isinstance(result.models[0], FittedTorchModel)
+    assert result.models[0].spec.name == model_name
+    assert data.equals(event_frame())
+
+
+def test_torch_runner_supports_target_only_data() -> None:
+    result = run_torch_experiment(
+        model=TorchModelRegistry().create("mlp", hidden_dim=4),
+        training=TorchTrainingConfig(
+            epochs=1,
+            batch_size=32,
+            validation_fraction=0.2,
+            patience=1,
+            device="cpu",
+            progress=False,
+        ),
+        data=event_frame(),
+        history=24,
+        horizon=24,
+        backtest_count=1,
+        peak_quantile=0.98,
+        covariate_cols=(),
+    )
+
+    assert result.predictions.height == 24
+    assert np.isfinite(result.predictions["predicted"].to_numpy()).all()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_torch_runner_reports_model_named_event_progress(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    RecordingProgress.instances.clear()
+    monkeypatch.setattr(experiment_runner, "tqdm", RecordingProgress, raising=False)
+
+    run_torch_experiment(
+        model=TorchModelRegistry().create("mlp", hidden_dim=4),
+        training=TorchTrainingConfig(
+            epochs=1,
+            batch_size=32,
+            validation_fraction=0.2,
+            patience=1,
+            device="cpu",
+            progress=enabled,
+        ),
+        data=event_frame(),
+        history=24,
+        horizon=24,
+        backtest_count=1,
+        peak_quantile=0.98,
+    )
+
+    event_progress = RecordingProgress.instances[0]
+    assert event_progress.kwargs == {
+        "desc": "Torch event backtests (mlp)",
+        "unit": "event",
+        "disable": not enabled,
+    }

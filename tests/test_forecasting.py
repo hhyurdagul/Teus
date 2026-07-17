@@ -6,7 +6,9 @@ import pytest
 from sklearn.base import BaseEstimator, RegressorMixin
 
 from teus.forecasting import (
+    DirectForecastWindows,
     DatasetRegistry,
+    make_direct_forecast_windows,
     make_autoregressive_windows,
     recursive_forecast,
     validate_time_series,
@@ -42,12 +44,41 @@ def test_windows_are_one_step_and_chronological() -> None:
 
 
 def test_target_only_windows() -> None:
-    windows = make_autoregressive_windows(
-        frame(), history=2, covariate_cols=()
-    )
+    windows = make_autoregressive_windows(frame(), history=2, covariate_cols=())
     np.testing.assert_array_equal(
         windows.features, [[10.0, 11.0], [11.0, 12.0], [12.0, 13.0]]
     )
+
+
+def test_direct_windows_align_history_covariates_and_horizon_targets() -> None:
+    windows = make_direct_forecast_windows(frame(rows=6), history=2, horizon=2)
+
+    assert isinstance(windows, DirectForecastWindows)
+    assert windows.history_values.shape == (3, 2, 2)
+    np.testing.assert_array_equal(
+        windows.history_values[0], [[10.0, 20.0], [11.0, 21.0]]
+    )
+    np.testing.assert_array_equal(windows.future_covariates[0], [[22.0], [23.0]])
+    np.testing.assert_array_equal(windows.targets[0], [12.0, 13.0])
+    np.testing.assert_array_equal(
+        windows.target_times[0], frame(rows=6)["Tarih"].to_numpy()[2:4]
+    )
+    assert windows.feature_columns == ("Debi", "Yagis")
+
+
+def test_direct_target_only_windows_have_an_empty_covariate_axis() -> None:
+    windows = make_direct_forecast_windows(
+        frame(rows=6), history=2, horizon=2, covariate_cols=()
+    )
+
+    assert windows.history_values.shape == (3, 2, 1)
+    assert windows.future_covariates.shape == (3, 2, 0)
+    np.testing.assert_array_equal(windows.targets[0], [12.0, 13.0])
+
+
+def test_direct_windows_reject_insufficient_rows() -> None:
+    with pytest.raises(ValueError, match="at least 4 rows"):
+        make_direct_forecast_windows(frame(rows=3), history=2, horizon=2)
 
 
 class LastValuePlusOne(RegressorMixin, BaseEstimator):
