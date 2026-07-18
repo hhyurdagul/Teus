@@ -7,6 +7,12 @@ import glob
 from pathlib import Path
 
 
+def percentage_weight(value: float) -> float:
+    """Convert a percentage rainfall weight to its numeric multiplier."""
+
+    return float(value) / 100.0
+
+
 def read_data(path: Path) -> pl.DataFrame:
     if path.suffix == ".csv":
         return pl.read_csv(path, infer_schema_length=100000, truncate_ragged_lines=True)
@@ -52,7 +58,6 @@ def clean_hourly_files(
             .sort(by="Tarih")
             .upsample(time_column="Tarih", every="1h")
         ).write_parquet(cleaned_dir / Path(path.stem).with_suffix(".parquet"))
-
 
 
 def clean_omgis():
@@ -113,7 +118,9 @@ def process_agis():
 
             omgi_df = pl.read_parquet(f"data/cleaned/OMGI_{omgi}.parquet").select(
                 "Tarih",
-                (pl.col("Yagis") * omgi_value).round(2).alias(f"Yagis_{j}"),
+                (pl.col("Yagis") * percentage_weight(omgi_value))
+                .round(2)
+                .alias(f"Yagis_{j}"),
             )
 
             cols_to_sum.append(f"Yagis_{j}")
