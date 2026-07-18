@@ -61,6 +61,9 @@ def test_direct_windows_align_history_covariates_and_horizon_targets() -> None:
     np.testing.assert_array_equal(windows.future_covariates[0], [[22.0], [23.0]])
     np.testing.assert_array_equal(windows.targets[0], [12.0, 13.0])
     np.testing.assert_array_equal(
+        windows.history_times[0], frame(rows=6)["Tarih"].to_numpy()[:2]
+    )
+    np.testing.assert_array_equal(
         windows.target_times[0], frame(rows=6)["Tarih"].to_numpy()[2:4]
     )
     assert windows.feature_columns == ("Debi", "Yagis")

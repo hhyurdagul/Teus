@@ -9,6 +9,8 @@ from uuid import uuid4
 
 import polars as pl
 
+from .input_contract import resolve_input_contract
+
 
 _STYLES = """
 :root { color-scheme: light; font-family: Inter, system-ui, sans-serif; }
@@ -90,6 +92,20 @@ def write_run_report(
         event_predictions = predictions.filter(
             pl.col("backtest_id") == backtest_id
         ).select(time_col, "step", "actual", "predicted")
+        training_section = ""
+        if event.get("training_plot"):
+            training_section = f"""
+              <h4>Training history</h4>
+              <img class="plot" src="{_escape(event["training_plot"])}"
+                alt="Training history for {_escape(event_id)}">
+              <p>
+                <a href="{_escape(event["training_history_csv"])}">History CSV</a>
+                ·
+                <a href="{_escape(event["training_history_parquet"])}">
+                  History Parquet
+                </a>
+              </p>
+            """
         event_sections.append(
             f"""
             <section class="card">
@@ -103,6 +119,7 @@ def write_run_report(
               <img class="plot" src="{_escape(event["forecast_plot"])}"
                 alt="Forecast graph for {_escape(event_id)}">
               <p><a href="{_escape(event["model_path"])}">Saved event model</a></p>
+              {training_section}
               <details>
                 <summary>Event predictions</summary>
                 {_dataframe_table(event_predictions)}
@@ -112,6 +129,8 @@ def write_run_report(
         )
 
     dataset = manifest["dataset"]
+    input_contract = resolve_input_contract(manifest)
+    required_inputs = ", ".join(input_contract["required_covariates"]) or "None"
     report = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -131,6 +150,8 @@ def write_run_report(
         {_escape(manifest["model_name"])}</span>
       <span class="pill">History: {_escape(manifest["history"])}</span>
       <span class="pill">Horizon: {_escape(manifest["horizon"])}</span>
+      <span class="pill">Input mode: {_escape(input_contract["input_mode"])}</span>
+      <span class="pill">Required inputs: {_escape(required_inputs)}</span>
       <span class="pill">Backtests:
         {_escape(manifest["run_parameters"]["actual_backtest_count"])} /
         {_escape(manifest["run_parameters"]["requested_backtest_count"])} requested
@@ -196,6 +217,7 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
     models: set[str] = set()
     histories: set[str] = set()
     horizons: set[str] = set()
+    input_modes: set[str] = set()
     cards: list[str] = []
     for event_root, champions in sorted(grouped.items(), key=lambda item: str(item[0])):
         champions.sort(key=lambda item: (str(item["family"]), str(item["model_name"])))
@@ -205,14 +227,19 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
         model_values = {str(item["model_name"]) for item in champions}
         history = str(first["history"])
         horizon = str(first["horizon"])
+        first_contract = resolve_input_contract(first)
+        input_mode = str(first_contract["input_mode"])
+        required_inputs = ", ".join(first_contract["required_covariates"]) or "None"
         datasets.add(dataset_label)
         families.update(family_values)
         models.update(model_values)
         histories.add(history)
         horizons.add(horizon)
+        input_modes.add(input_mode)
 
         rows = []
         for champion in champions:
+            input_contract = resolve_input_contract(champion)
             checkpoint_dir = champion["_checkpoint_dir"]
             relative_checkpoint = checkpoint_dir.relative_to(checkpoints_dir)
             run_path = Path(str(champion.get("run_path", "")))
@@ -227,6 +254,8 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
                 "<tr>"
                 f"<td>{_escape(champion['family'])}</td>"
                 f"<td>{_escape(champion['model_name'])}</td>"
+                f"<td>{_escape(input_contract['input_mode'])}</td>"
+                f"<td>{_escape(', '.join(input_contract['required_covariates']) or 'None')}</td>"
                 f"<td>{_escape(champion.get('event_rmse'))}</td>"
                 f"<td>{_escape(mape)}</td>"
                 f"<td>{_escape(champion.get('event_mape_count'))}</td>"
@@ -242,6 +271,8 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
                 str(first["event_id"]),
                 *family_values,
                 *model_values,
+                input_mode,
+                required_inputs,
             ]
         ).lower()
         cards.append(
@@ -250,6 +281,7 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
               data-dataset="{_escape(dataset_label)}"
               data-family="{_escape(" ".join(sorted(family_values)))}"
               data-model="{_escape(" ".join(sorted(model_values)))}"
+              data-input-mode="{_escape(input_mode)}"
               data-history="{_escape(history)}"
               data-horizon="{_escape(horizon)}"
               data-search="{_escape(search)}">
@@ -257,12 +289,15 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
               <div class="meta">
                 <span class="pill">History: {_escape(history)}</span>
                 <span class="pill">Horizon: {_escape(horizon)}</span>
+                <span class="pill">Input mode: {_escape(input_mode)}</span>
+                <span class="pill">Required inputs: {_escape(required_inputs)}</span>
                 <span class="pill">Threshold: {_escape(first.get("event_discharge_threshold"))}</span>
               </div>
               <img class="plot" src="{_escape(comparison_relative)}"
                 alt="Best checkpoint comparison for {_escape(first["event_id"])}">
               <div class="table-wrap"><table>
-                <thead><tr><th>Family</th><th>Model</th><th>RMSE</th>
+                <thead><tr><th>Family</th><th>Model</th><th>Input mode</th>
+                  <th>Required inputs</th><th>RMSE</th>
                   <th>Thresholded MAPE</th><th>Qualifying points</th>
                   <th>Checkpoint</th><th>Run report</th></tr></thead>
                 <tbody>{"".join(rows)}</tbody>
@@ -288,12 +323,13 @@ def write_checkpoint_dashboard(checkpoints_dir: Path) -> Path:
 <main>
   <section class="hero">
     <h1>Teus best checkpoints</h1>
-    <p>Current per-event champions. Promotion remains based on strict RMSE
-      improvement; thresholded MAPE is shown for extreme discharge values.</p>
+    <p>Current per-event champions. Promotion uses lower thresholded MAPE,
+      with lower RMSE as the tie-breaker.</p>
     <div class="filters">
       <label>Dataset<select id="dataset-filter">{_select_options(datasets)}</select></label>
       <label>Family<select id="family-filter">{_select_options(families)}</select></label>
       <label>Model<select id="model-filter">{_select_options(models)}</select></label>
+      <label>Input mode<select id="input-mode-filter">{_select_options(input_modes)}</select></label>
       <label>History<select id="history-filter">{_select_options(histories)}</select></label>
       <label>Horizon<select id="horizon-filter">{_select_options(horizons)}</select></label>
       <label>Event search<input id="checkpoint-filter" type="search"
@@ -308,6 +344,7 @@ const controls = {{
   dataset: document.querySelector('#dataset-filter'),
   family: document.querySelector('#family-filter'),
   model: document.querySelector('#model-filter'),
+  inputMode: document.querySelector('#input-mode-filter'),
   history: document.querySelector('#history-filter'),
   horizon: document.querySelector('#horizon-filter'),
   search: document.querySelector('#checkpoint-filter')
@@ -317,6 +354,7 @@ function filterCards() {{
     const matches = (!controls.dataset.value || card.dataset.dataset === controls.dataset.value)
       && (!controls.family.value || card.dataset.family.split(' ').includes(controls.family.value))
       && (!controls.model.value || card.dataset.model.split(' ').includes(controls.model.value))
+      && (!controls.inputMode.value || card.dataset.inputMode === controls.inputMode.value)
       && (!controls.history.value || card.dataset.history === controls.history.value)
       && (!controls.horizon.value || card.dataset.horizon === controls.horizon.value)
       && (!controls.search.value || card.dataset.search.includes(controls.search.value.toLowerCase()));

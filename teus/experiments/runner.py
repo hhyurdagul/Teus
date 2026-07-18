@@ -62,8 +62,8 @@ def _validate_common_inputs(
 ) -> tuple[str, ...]:
     if history < 1:
         raise ValueError("history must be at least 1.")
-    if horizon < 24 or horizon % 24:
-        raise ValueError("horizon must be a positive multiple of 24 hours.")
+    if horizon != 72:
+        raise ValueError("horizon must be exactly 72 hours.")
     if backtest_count < 1:
         raise ValueError("backtest_count must be at least 1.")
     if not 0 < peak_quantile < 1:
@@ -81,11 +81,6 @@ def _validate_common_inputs(
     return covariates
 
 
-def _event_days(horizon: int) -> int:
-    days = horizon // 24
-    return days if days % 2 else days + 1
-
-
 def _select_events(
     *,
     data: pl.DataFrame,
@@ -96,13 +91,19 @@ def _select_events(
     target_col: str,
     peak_quantile: float,
 ) -> list[dict[str, object]]:
+    minimum_range_start = (
+        cast(datetime, data[time_col][history + 1])
+        if data.height > history + 1
+        else cast(datetime, data[time_col].max()) + timedelta(hours=1)
+    )
     detected = build_peak_date_ranges(
         data,
         value_col=target_col,
         time_col=time_col,
-        range_days=_event_days(horizon),
-        n_ranges=None,
+        range_hours=horizon,
+        n_ranges=backtest_count,
         peak_quantile=peak_quantile,
+        minimum_range_start=minimum_range_start,
     )
     max_time = cast(datetime, data[time_col].max())
     eligible: list[dict[str, object]] = []
@@ -126,7 +127,7 @@ def _select_events(
             "No qualifying events exceed the discharge threshold with enough "
             "history and complete forecast data."
         )
-    return eligible[-min(backtest_count, len(eligible)) :]
+    return eligible
 
 
 def _metric_row(
@@ -272,7 +273,7 @@ def run_ml_experiment(
     model: Any,
     data: pl.DataFrame,
     history: int = 168,
-    horizon: int = 24,
+    horizon: int = 72,
     backtest_count: int = 1,
     time_col: str = "Tarih",
     target_col: str = "Debi",
@@ -383,7 +384,7 @@ def run_torch_experiment(
     data: pl.DataFrame,
     training: TorchTrainingConfig = TorchTrainingConfig(),
     history: int = 168,
-    horizon: int = 24,
+    horizon: int = 72,
     backtest_count: int = 1,
     time_col: str = "Tarih",
     target_col: str = "Debi",
@@ -444,7 +445,12 @@ def run_torch_experiment(
             if covariates
             else None
         )
-        predicted = fitted.forecast(history_values, future_covariates)
+        predicted = fitted.forecast(
+            history_values,
+            future_covariates,
+            history_times=train_df.tail(history)[time_col].to_numpy(),
+            future_times=forecast_df[time_col].to_numpy(),
+        )
         return fitted, predicted, windows.targets.shape[0]
 
     result = _execute_backtests(
@@ -480,4 +486,3 @@ def run_torch_experiment(
         },
     )
     return replace(result, artifacts=run_artifacts)
-

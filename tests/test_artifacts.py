@@ -22,11 +22,11 @@ from teus.forecasting import TorchModelRegistry, make_direct_forecast_windows
 
 
 def event_frame() -> pl.DataFrame:
-    rows = 24 * 12
+    rows = 24 * 18
     start = datetime(2024, 1, 1)
     target = np.ones(rows, dtype=float)
-    target[4 * 24 + 12] = 100.0
-    target[8 * 24 + 12] = 50.0
+    target[10 * 24 + 12] = 100.0
+    target[14 * 24 + 12] = 50.0
     return pl.DataFrame(
         {
             "Tarih": [start + timedelta(hours=index) for index in range(rows)],
@@ -138,6 +138,10 @@ def test_torch_model_round_trips_with_scaler_and_registry_metadata(
         ),
     )
     history_values = data.tail(3).select("Debi", "Yagis").to_numpy()
+    history_times = data.tail(3)["Tarih"].to_numpy()
+    future_times = np.array(
+        [np.datetime64("2024-01-01T16:00"), np.datetime64("2024-01-01T17:00")]
+    )
     future_covariates = np.array([[0.0], [1.0]])
     store = ArtifactStore(
         ArtifactConfig(
@@ -152,7 +156,84 @@ def test_torch_model_round_trips_with_scaler_and_registry_metadata(
 
     assert manifest["family"] == "torch"
     assert manifest["model_name"] == "mlp"
+    assert manifest["preprocessing"]["feature_columns"] == ["Debi", "Yagis"]
+    assert manifest["preprocessing"]["log1p_columns"] == ["Debi", "Yagis"]
+    assert manifest["preprocessing"]["calendar_features"] is True
+    assert manifest["preprocessing"]["calendar_columns"] == [
+        "hour_sin",
+        "hour_cos",
+        "month_sin",
+        "month_cos",
+    ]
+    assert len(manifest["training_history"]) == 1
+    assert manifest["training_history"][0]["epoch"] == 1
+    assert manifest["mixed_precision_used"] is False
     assert isinstance(loaded, FittedTorchModel)
+    assert loaded.mixed_precision_used is False
+    assert loaded.training_history == fitted.training_history
+    np.testing.assert_allclose(
+        loaded.forecast(
+            history_values,
+            future_covariates,
+            history_times=history_times,
+            future_times=future_times,
+        ),
+        fitted.forecast(
+            history_values,
+            future_covariates,
+            history_times=history_times,
+            future_times=future_times,
+        ),
+    )
+
+
+def test_legacy_torch_manifest_loads_without_preprocessing_metadata(
+    tmp_path: Path,
+) -> None:
+    data = pl.DataFrame(
+        {
+            "Tarih": pl.datetime_range(
+                start=pl.datetime(2024, 1, 1),
+                end=pl.datetime(2024, 1, 1, 15),
+                interval="1h",
+                eager=True,
+            ),
+            "Debi": np.linspace(10.0, 20.0, 16),
+            "Yagis": np.arange(16, dtype=float) % 4,
+        }
+    )
+    fitted = train_torch_model(
+        spec=TorchModelRegistry().create("mlp", hidden_dim=4),
+        windows=make_direct_forecast_windows(data, history=3, horizon=2),
+        training=TorchTrainingConfig(
+            epochs=1,
+            batch_size=4,
+            validation_fraction=0.2,
+            patience=1,
+            device="cpu",
+            progress=False,
+            log1p_target=False,
+            log1p_covariate_cols=(),
+            calendar_features=False,
+        ),
+    )
+    model_dir = tmp_path / "legacy-torch"
+    store = ArtifactStore(
+        ArtifactConfig(
+            runs_dir=tmp_path / "runs",
+            checkpoints_dir=tmp_path / "checkpoints",
+        )
+    )
+    store.write_model(fitted, model_dir)
+    manifest_path = model_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("preprocessing")
+    manifest_path.write_text(json.dumps(manifest))
+
+    loaded = store.load_checkpoint(model_dir)
+    history_values = data.tail(3).select("Debi", "Yagis").to_numpy()
+    future_covariates = np.array([[0.0], [1.0]])
+
     np.testing.assert_allclose(
         loaded.forecast(history_values, future_covariates),
         fitted.forecast(history_values, future_covariates),
@@ -171,7 +252,13 @@ def assert_complete_run_artifacts(
     assert manifest["dataset"]["label"] == "D08A084"
     assert len(manifest["dataset"]["fingerprint"]) == 64
     assert manifest["history"] == 24
-    assert manifest["horizon"] == 24
+    assert manifest["horizon"] == 72
+    assert manifest["input_contract"] == {
+        "input_mode": "multivariate",
+        "target_column": "Debi",
+        "required_covariates": ["Yagis"],
+        "feature_columns": ["Debi", "Yagis"],
+    }
     assert manifest["events"][0]["mape"] is not None
     assert manifest["events"][0]["mape_count"] > 0
     assert manifest["events"][0]["discharge_threshold"] == pytest.approx(
@@ -184,10 +271,21 @@ def assert_complete_run_artifacts(
     event_id = manifest["events"][0]["event_id"]
     assert (run_dir / "events" / event_id / "forecast.png").is_file()
     assert (run_dir / "models" / event_id / "manifest.json").is_file()
+    if family == "torch":
+        event_manifest = manifest["events"][0]
+        assert (run_dir / event_manifest["training_history_parquet"]).is_file()
+        assert (run_dir / event_manifest["training_history_csv"]).is_file()
+        assert (run_dir / event_manifest["training_plot"]).is_file()
     assert len(result.artifacts.promoted_checkpoints) == 1
     checkpoint = result.artifacts.promoted_checkpoints[0]
     assert (checkpoint / "manifest.json").is_file()
     assert (checkpoint / "predictions.parquet").is_file()
+    checkpoint_manifest = json.loads((checkpoint / "manifest.json").read_text())
+    assert checkpoint_manifest["input_contract"] == manifest["input_contract"]
+    run_model_manifest = json.loads(
+        (run_dir / "models" / event_id / "manifest.json").read_text()
+    )
+    assert run_model_manifest["input_contract"] == manifest["input_contract"]
     assert {path.name for path in result.artifacts.comparison_paths} == {
         "comparison.png",
         "comparison.parquet",
@@ -198,9 +296,15 @@ def assert_complete_run_artifacts(
     report = result.artifacts.report_path.read_text(encoding="utf-8")
     assert model_name in report
     assert "Thresholded MAPE" in report
+    assert "Input mode" in report
+    assert "multivariate" in report
+    assert "Yagis" in report
     assert 'src="metrics.png"' in report
     assert f'src="events/{event_id}/forecast.png"' in report
     assert "Event predictions" in report
+    if family == "torch":
+        assert "Training history" in report
+        assert f'src="events/{event_id}/training.png"' in report
     assert result.artifacts.checkpoint_dashboard_path == (
         result.artifacts.promoted_checkpoints[0].parents[3] / "index.html"
     )
@@ -219,7 +323,7 @@ def test_ml_runner_archives_complete_successful_run(tmp_path: Path) -> None:
         model=LinearRegression(),
         data=event_frame(),
         history=24,
-        horizon=24,
+        horizon=72,
         backtest_count=1,
         peak_quantile=0.98,
         progress=False,
@@ -254,7 +358,7 @@ def test_torch_runner_archives_complete_successful_run(tmp_path: Path) -> None:
         ),
         data=event_frame(),
         history=24,
-        horizon=24,
+        horizon=72,
         backtest_count=1,
         peak_quantile=0.98,
         artifacts=config,
@@ -280,7 +384,7 @@ def test_best_checkpoints_use_strict_rmse_and_merge_model_families(
     arguments = {
         "data": event_frame(),
         "history": 24,
-        "horizon": 24,
+        "horizon": 72,
         "backtest_count": 1,
         "peak_quantile": 0.98,
         "progress": False,
@@ -338,6 +442,8 @@ def test_best_checkpoints_use_strict_rmse_and_merge_model_families(
     assert "mlp" in dashboard
     assert "Thresholded MAPE" in dashboard
     assert "checkpoint-filter" in dashboard
+    assert "input-mode-filter" in dashboard
+    assert "Required inputs" in dashboard
     assert "comparison.png" in dashboard
     assert len(list(config.checkpoints_dir.rglob("*.html"))) == 1
 
@@ -347,15 +453,130 @@ def test_best_checkpoints_use_strict_rmse_and_merge_model_families(
     assert set(best["family"]) == {"ml", "torch"}
     assert best["mape"].is_not_null().all()
     assert best["mape_count"].min() > 0
+    assert best["input_mode"].to_list() == ["multivariate", "multivariate"]
+    assert best["required_covariates"].to_list() == [["Yagis"], ["Yagis"]]
     loaded = store.load_best(
         dataset_label="D08A084",
         family="ml",
         model_name="LinearRegression",
         event_id=first_manifest["event_id"],
         history=24,
-        horizon=24,
+        horizon=72,
     )
     assert isinstance(loaded, LinearRegression)
+
+
+def test_checkpoint_promotion_prefers_thresholded_mape_then_rmse(
+    tmp_path: Path,
+) -> None:
+    config = ArtifactConfig(
+        runs_dir=tmp_path / "runs",
+        checkpoints_dir=tmp_path / "checkpoints",
+        dataset_label="D08A084",
+    )
+    result = run_ml_experiment(
+        model=LinearRegression(),
+        data=event_frame(),
+        history=24,
+        horizon=72,
+        backtest_count=1,
+        peak_quantile=0.98,
+        progress=False,
+        artifacts=config,
+    )
+    store = ArtifactStore(config)
+    checkpoint = result.artifacts.promoted_checkpoints[0]
+    checkpoint_manifest_path = checkpoint / "manifest.json"
+    checkpoint_manifest = json.loads(checkpoint_manifest_path.read_text())
+    checkpoint_manifest["event_mape"] = 20.0
+    checkpoint_manifest["event_rmse"] = 10.0
+    checkpoint_manifest["event_mape_count"] = 1
+    checkpoint_manifest_path.write_text(json.dumps(checkpoint_manifest))
+
+    run_manifest_path = result.artifacts.run_dir / "manifest.json"
+
+    def promote(*, mape: float, rmse: float, count: int = 1):
+        run_manifest = json.loads(run_manifest_path.read_text())
+        run_manifest["events"][0]["mape"] = mape
+        run_manifest["events"][0]["rmse"] = rmse
+        run_manifest["events"][0]["mape_count"] = count
+        run_manifest_path.write_text(json.dumps(run_manifest))
+        return store.promote_run(result.artifacts)
+
+    promoted, _ = promote(mape=15.0, rmse=20.0)
+    assert promoted == (checkpoint,)
+
+    promoted, _ = promote(mape=15.0, rmse=19.0)
+    assert promoted == (checkpoint,)
+
+    promoted, _ = promote(mape=16.0, rmse=1.0)
+    assert promoted == ()
+
+    promoted, _ = promote(mape=10.0, rmse=1.0, count=0)
+    assert promoted == ()
+
+
+def test_univariate_and_multivariate_champions_are_discoverable_separately(
+    tmp_path: Path,
+) -> None:
+    config = ArtifactConfig(
+        runs_dir=tmp_path / "runs",
+        checkpoints_dir=tmp_path / "checkpoints",
+        dataset_label="D08A084",
+    )
+    common = {
+        "model": LinearRegression(),
+        "data": event_frame(),
+        "history": 24,
+        "horizon": 72,
+        "backtest_count": 1,
+        "peak_quantile": 0.98,
+        "progress": False,
+        "artifacts": config,
+    }
+
+    univariate = run_ml_experiment(covariate_cols=(), **common)
+    multivariate = run_ml_experiment(covariate_cols=("Yagis",), **common)
+
+    assert (
+        univariate.artifacts.promoted_checkpoints[0]
+        != (multivariate.artifacts.promoted_checkpoints[0])
+    )
+    store = ArtifactStore(config)
+    all_best = store.list_best(model_name="LinearRegression")
+    assert set(all_best["input_mode"]) == {"univariate", "multivariate"}
+    univariate_best = store.list_best(
+        model_name="LinearRegression",
+        input_mode="univariate",
+        required_covariates=(),
+    )
+    rain_best = store.list_best(
+        model_name="LinearRegression",
+        input_mode="multivariate",
+        required_covariates=("Yagis",),
+    )
+    assert univariate_best.height == 1
+    assert univariate_best["feature_columns"].to_list() == [["Debi"]]
+    assert rain_best.height == 1
+    assert rain_best["feature_columns"].to_list() == [["Debi", "Yagis"]]
+    loaded = store.load_best(
+        dataset_label="D08A084",
+        family="ml",
+        model_name="LinearRegression",
+        event_id=univariate_best[0, "event_id"],
+        history=24,
+        horizon=72,
+        input_mode="univariate",
+        required_covariates=(),
+    )
+    assert isinstance(loaded, LinearRegression)
+
+    dashboard = multivariate.artifacts.checkpoint_dashboard_path.read_text(
+        encoding="utf-8"
+    )
+    assert "univariate" in dashboard
+    assert "multivariate" in dashboard
+    assert "Yagis" in dashboard
 
 
 def test_artifact_persistence_can_be_disabled() -> None:
@@ -363,7 +584,7 @@ def test_artifact_persistence_can_be_disabled() -> None:
         model=LinearRegression(),
         data=event_frame(),
         history=24,
-        horizon=24,
+        horizon=72,
         backtest_count=1,
         peak_quantile=0.98,
         progress=False,
@@ -386,7 +607,7 @@ def test_run_artifacts_record_requested_and_actual_backtest_counts(
         model=LinearRegression(),
         data=event_frame(),
         history=24,
-        horizon=24,
+        horizon=72,
         backtest_count=50,
         peak_quantile=0.98,
         progress=False,
@@ -419,7 +640,7 @@ def test_zero_qualifying_events_create_no_artifact_directories(
             model=LinearRegression(),
             data=data,
             history=24,
-            horizon=24,
+            horizon=72,
             backtest_count=50,
             peak_quantile=0.98,
             progress=False,
@@ -449,7 +670,7 @@ def test_checkpoint_dashboard_supports_empty_and_legacy_checkpoint_roots(
         model=LinearRegression(),
         data=event_frame(),
         history=24,
-        horizon=24,
+        horizon=72,
         backtest_count=1,
         peak_quantile=0.98,
         progress=False,
@@ -462,10 +683,16 @@ def test_checkpoint_dashboard_supports_empty_and_legacy_checkpoint_roots(
     checkpoint_manifest.pop("event_mape")
     checkpoint_manifest.pop("event_mape_count")
     checkpoint_manifest.pop("event_discharge_threshold")
+    checkpoint_manifest.pop("input_contract")
     checkpoint_manifest_path.write_text(json.dumps(checkpoint_manifest))
 
     dashboard = store.refresh_checkpoint_dashboard().read_text(encoding="utf-8")
 
     assert "LinearRegression" in dashboard
     assert "N/A" in dashboard
+    assert "multivariate" in dashboard
+    assert "Yagis" in dashboard
     assert len(list(config.checkpoints_dir.rglob("*.html"))) == 1
+    legacy_best = store.list_best(model_name="LinearRegression")
+    assert legacy_best[0, "input_mode"] == "multivariate"
+    assert legacy_best["required_covariates"].to_list() == [["Yagis"]]

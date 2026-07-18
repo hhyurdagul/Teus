@@ -14,18 +14,35 @@ from teus.forecasting.data import DirectForecastWindows
 from teus.forecasting.model_registry import TorchModelSpec
 from teus.forecasting.torch_models import build_torch_model
 
+from .torch_preprocessing import (
+    TorchPreprocessingState,
+    fit_preprocessing,
+    inverse_target,
+    transform_forecast_inputs,
+    transform_windows,
+)
+
 
 @dataclass(frozen=True)
 class TorchTrainingConfig:
     """Training controls shared by all curated Torch architectures."""
 
     epochs: int = 300
-    learning_rate: float = 0.005
-    batch_size: int = 256
+    learning_rate: float = 0.001
+    batch_size: int = 128
     validation_fraction: float = 0.2
     patience: int = 20
     min_delta: float = 1e-5
-    teacher_forcing_ratio: float = 0.5
+    teacher_forcing_ratio: float = 0.4
+    final_teacher_forcing_ratio: float = 0.05
+    peak_loss_quantile: float = 0.99
+    peak_loss_weight: float = 10.0
+    scheduler_patience: int = 2
+    scheduler_factor: float = 0.5
+    log1p_target: bool = True
+    log1p_covariate_cols: tuple[str, ...] = ("Yagis",)
+    calendar_features: bool = True
+    mixed_precision: bool = True
     seed: int = 42
     device: str = "auto"
     progress: bool = True
@@ -45,6 +62,31 @@ class TorchTrainingConfig:
             raise ValueError("min_delta must be non-negative.")
         if not 0 <= self.teacher_forcing_ratio <= 1:
             raise ValueError("teacher_forcing_ratio must be between 0 and 1.")
+        if not 0 <= self.final_teacher_forcing_ratio <= self.teacher_forcing_ratio:
+            raise ValueError(
+                "final_teacher_forcing_ratio must be between 0 and "
+                "teacher_forcing_ratio."
+            )
+        if not 0 < self.peak_loss_quantile < 1:
+            raise ValueError("peak_loss_quantile must be between 0 and 1.")
+        if self.peak_loss_weight < 1:
+            raise ValueError("peak_loss_weight must be at least 1.")
+        if self.scheduler_patience < 0:
+            raise ValueError("scheduler_patience must be non-negative.")
+        if not 0 < self.scheduler_factor < 1:
+            raise ValueError("scheduler_factor must be between 0 and 1.")
+        if not isinstance(self.log1p_target, bool):
+            raise ValueError("log1p_target must be a boolean.")
+        covariate_logs = tuple(self.log1p_covariate_cols)
+        if any(not isinstance(column, str) or not column for column in covariate_logs):
+            raise ValueError("log1p_covariate_cols must contain non-empty strings.")
+        if len(set(covariate_logs)) != len(covariate_logs):
+            raise ValueError("log1p_covariate_cols must not contain duplicates.")
+        object.__setattr__(self, "log1p_covariate_cols", covariate_logs)
+        if not isinstance(self.calendar_features, bool):
+            raise ValueError("calendar_features must be a boolean.")
+        if not isinstance(self.mixed_precision, bool):
+            raise ValueError("mixed_precision must be a boolean.")
         if self.seed < 0:
             raise ValueError("seed must be non-negative.")
         if self.device not in {"auto", "cpu", "cuda", "mps"}:
@@ -78,6 +120,19 @@ class StandardizationStats:
 
 
 @dataclass(frozen=True)
+class TrainingEpoch:
+    """Metrics recorded after one completed optimizer epoch."""
+
+    epoch: int
+    training_loss: float
+    validation_loss: float
+    best_validation_loss: float
+    learning_rate: float
+    teacher_forcing_ratio: float
+    retained_best: bool
+
+
+@dataclass(frozen=True)
 class FittedTorchModel:
     """A fitted module plus the metadata required for raw-value forecasting."""
 
@@ -87,18 +142,47 @@ class FittedTorchModel:
     history: int
     horizon: int
     feature_columns: tuple[str, ...]
+    preprocessing: TorchPreprocessingState | None = None
+    training_history: tuple[TrainingEpoch, ...] = ()
+    mixed_precision_used: bool = False
 
     def __post_init__(self) -> None:
         if self.history < 1 or self.horizon < 1:
             raise ValueError("history and horizon must be at least 1.")
-        if len(self.feature_columns) != self.stats.means.size:
-            raise ValueError("Scaling statistics must match feature_columns.")
+        feature_columns = tuple(self.feature_columns)
+        object.__setattr__(self, "feature_columns", feature_columns)
+        object.__setattr__(self, "training_history", tuple(self.training_history))
+        if not isinstance(self.mixed_precision_used, bool):
+            raise ValueError("mixed_precision_used must be a boolean.")
+        preprocessing = self.preprocessing
+        if preprocessing is None:
+            preprocessing = TorchPreprocessingState(
+                feature_columns=feature_columns,
+                log1p_columns=(),
+                calendar_features=False,
+                means=self.stats.means,
+                scales=self.stats.scales,
+            )
+            object.__setattr__(self, "preprocessing", preprocessing)
+        if preprocessing.feature_columns != feature_columns:
+            raise ValueError(
+                "Preprocessing feature columns must match feature_columns."
+            )
+        if (
+            self.stats.means.size != preprocessing.model_feature_count
+            or not np.array_equal(self.stats.means, preprocessing.means)
+            or not np.array_equal(self.stats.scales, preprocessing.scales)
+        ):
+            raise ValueError("Scaling statistics must match preprocessing.")
         self.module.cpu().eval()
 
     def forecast(
         self,
         history_values: np.ndarray,
         future_covariates: np.ndarray | None = None,
+        *,
+        history_times: np.ndarray | None = None,
+        future_times: np.ndarray | None = None,
     ) -> np.ndarray:
         """Forecast one direct horizon from raw chronological values."""
 
@@ -132,11 +216,12 @@ class FittedTorchModel:
                 )
             covariates = np.empty(expected_covariate_shape, dtype=np.float64)
 
-        scaled_history = (history_array - self.stats.means) / self.stats.scales
-        scaled_covariates = (
-            (covariates - self.stats.means[1:]) / self.stats.scales[1:]
-            if covariate_count
-            else covariates
+        scaled_history, scaled_covariates = transform_forecast_inputs(
+            history_array,
+            covariates,
+            history_times=history_times,
+            future_times=future_times,
+            state=self.preprocessing,
         )
         with torch.no_grad():
             output = self.module(
@@ -153,7 +238,7 @@ class FittedTorchModel:
             )
         if not np.isfinite(predicted).all():
             raise RuntimeError("The Torch model produced non-finite predictions.")
-        return predicted[0] * self.stats.scales[0] + self.stats.means[0]
+        return inverse_target(predicted[0], self.preprocessing)
 
 
 def split_direct_windows(
@@ -194,6 +279,16 @@ def resolve_device(requested: str) -> torch.device:
     ):
         raise ValueError("MPS was requested but is not available.")
     return torch.device(requested)
+
+
+def _cuda_training_options(device: torch.device) -> dict[str, bool]:
+    """Return transfer and optimizer flags supported by the resolved device."""
+
+    enabled = device.type == "cuda"
+    return {
+        "pin_memory": enabled,
+        "fused_adam": enabled,
+    }
 
 
 def _fit_stats(
@@ -257,6 +352,43 @@ def _checked_output(
     return output
 
 
+def weighted_mse(
+    output: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    raw_targets: torch.Tensor,
+    peak_threshold: float,
+    peak_weight: float,
+) -> torch.Tensor:
+    """Return element-wise MSE with extra weight above a raw target threshold."""
+
+    if output.shape != target.shape or raw_targets.shape != target.shape:
+        raise ValueError("output, target, and raw_targets must have matching shapes.")
+    weights = torch.where(
+        raw_targets > peak_threshold,
+        torch.as_tensor(peak_weight, dtype=target.dtype, device=target.device),
+        torch.ones((), dtype=target.dtype, device=target.device),
+    )
+    return (torch.square(output - target) * weights).mean()
+
+
+def teacher_forcing_for_epoch(
+    *,
+    epoch: int,
+    epochs: int,
+    initial: float,
+    final: float,
+) -> float:
+    """Linearly decay teacher forcing across the configured epoch range."""
+
+    if epochs < 1 or not 0 <= epoch < epochs:
+        raise ValueError("epoch must be within the configured epoch count.")
+    if epochs == 1:
+        return float(final)
+    progress = epoch / (epochs - 1)
+    return float(initial + (final - initial) * progress)
+
+
 def train_torch_model(
     *,
     spec: TorchModelSpec,
@@ -272,11 +404,34 @@ def train_torch_model(
         horizon=horizon,
         validation_fraction=training.validation_fraction,
     )
-    validation_start = int(validation_indices[0])
-    stats = _fit_stats(windows, validation_start)
-    histories, covariates, targets = _scaled_tensors(windows, stats)
+    log1p_columns = (
+        (windows.feature_columns[0],) if training.log1p_target else ()
+    ) + tuple(
+        column
+        for column in training.log1p_covariate_cols
+        if column in windows.feature_columns[1:]
+    )
+    preprocessing = fit_preprocessing(
+        windows,
+        train_indices=train_indices,
+        log1p_columns=log1p_columns,
+        calendar_features=training.calendar_features,
+    )
+    stats = StandardizationStats(
+        means=preprocessing.means,
+        scales=preprocessing.scales,
+    )
+    histories, covariates, targets = transform_windows(windows, preprocessing)
+    raw_targets = torch.as_tensor(windows.targets, dtype=torch.float32)
+    peak_threshold = float(
+        np.quantile(
+            windows.targets[train_indices],
+            training.peak_loss_quantile,
+        )
+    )
 
     device = resolve_device(training.device)
+    cuda_options = _cuda_training_options(device)
     torch.manual_seed(training.seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(training.seed)
@@ -284,8 +439,8 @@ def train_torch_model(
         spec,
         history=history,
         horizon=horizon,
-        feature_count=feature_count,
-        covariate_count=feature_count - 1,
+        feature_count=preprocessing.model_feature_count,
+        covariate_count=preprocessing.model_feature_count - 1,
     ).to(device)
 
     generator = torch.Generator().manual_seed(training.seed)
@@ -294,25 +449,40 @@ def train_torch_model(
             histories[train_indices],
             covariates[train_indices],
             targets[train_indices],
+            raw_targets[train_indices],
         ),
         batch_size=training.batch_size,
         shuffle=True,
         generator=generator,
+        pin_memory=cuda_options["pin_memory"],
     )
     validation_loader = DataLoader(
         TensorDataset(
             histories[validation_indices],
             covariates[validation_indices],
             targets[validation_indices],
+            raw_targets[validation_indices],
         ),
         batch_size=training.batch_size,
         shuffle=False,
+        pin_memory=cuda_options["pin_memory"],
     )
-    optimizer = torch.optim.Adam(model.parameters(), lr=training.learning_rate)
-    criterion = nn.MSELoss()
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=training.learning_rate,
+        fused=cuda_options["fused_adam"],
+    )
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        patience=training.scheduler_patience,
+        factor=training.scheduler_factor,
+    )
     best_loss = float("inf")
     best_state = copy.deepcopy(model.state_dict())
     epochs_without_improvement = 0
+    training_history: list[TrainingEpoch] = []
+    amp_enabled = training.mixed_precision and device.type == "cuda"
+    grad_scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     epoch_progress = tqdm(
         range(training.epochs),
@@ -322,27 +492,63 @@ def train_torch_model(
         disable=not training.progress,
     )
     for epoch in epoch_progress:
+        teacher_forcing = teacher_forcing_for_epoch(
+            epoch=epoch,
+            epochs=training.epochs,
+            initial=training.teacher_forcing_ratio,
+            final=training.final_teacher_forcing_ratio,
+        )
         model.train()
         training_loss = 0.0
         training_samples = 0
-        for batch_histories, batch_covariates, batch_targets in loader:
-            batch_histories = batch_histories.to(device)
-            batch_covariates = batch_covariates.to(device)
-            batch_targets = batch_targets.to(device)
-            optimizer.zero_grad()
-            output = _checked_output(
-                model,
-                batch_histories,
-                batch_covariates,
-                batch_targets,
-                horizon=horizon,
-                teacher_forcing_ratio=training.teacher_forcing_ratio,
+        for (
+            batch_histories,
+            batch_covariates,
+            batch_targets,
+            batch_raw_targets,
+        ) in loader:
+            batch_histories = batch_histories.to(
+                device,
+                non_blocking=cuda_options["pin_memory"],
             )
-            loss = criterion(output, batch_targets)
+            batch_covariates = batch_covariates.to(
+                device,
+                non_blocking=cuda_options["pin_memory"],
+            )
+            batch_targets = batch_targets.to(
+                device,
+                non_blocking=cuda_options["pin_memory"],
+            )
+            batch_raw_targets = batch_raw_targets.to(
+                device,
+                non_blocking=cuda_options["pin_memory"],
+            )
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.float16,
+                enabled=amp_enabled,
+            ):
+                output = _checked_output(
+                    model,
+                    batch_histories,
+                    batch_covariates,
+                    batch_targets,
+                    horizon=horizon,
+                    teacher_forcing_ratio=teacher_forcing,
+                )
+                loss = weighted_mse(
+                    output,
+                    batch_targets,
+                    raw_targets=batch_raw_targets,
+                    peak_threshold=peak_threshold,
+                    peak_weight=training.peak_loss_weight,
+                )
             if not torch.isfinite(loss):
                 raise RuntimeError("Torch training produced a non-finite loss.")
-            loss.backward()
-            optimizer.step()
+            grad_scaler.scale(loss).backward()
+            grad_scaler.step(optimizer)
+            grad_scaler.update()
             batch_size = batch_histories.shape[0]
             training_loss += float(loss.item()) * batch_size
             training_samples += batch_size
@@ -353,28 +559,59 @@ def train_torch_model(
         validation_loss = 0.0
         validation_samples = 0
         with torch.no_grad():
-            for batch_histories, batch_covariates, batch_targets in validation_loader:
-                batch_histories = batch_histories.to(device)
-                batch_covariates = batch_covariates.to(device)
-                batch_targets = batch_targets.to(device)
-                output = _checked_output(
-                    model,
-                    batch_histories,
-                    batch_covariates,
-                    batch_targets,
-                    horizon=horizon,
-                    teacher_forcing_ratio=0.0,
+            for (
+                batch_histories,
+                batch_covariates,
+                batch_targets,
+                batch_raw_targets,
+            ) in validation_loader:
+                batch_histories = batch_histories.to(
+                    device,
+                    non_blocking=cuda_options["pin_memory"],
                 )
-                batch_loss = criterion(output, batch_targets)
+                batch_covariates = batch_covariates.to(
+                    device,
+                    non_blocking=cuda_options["pin_memory"],
+                )
+                batch_targets = batch_targets.to(
+                    device,
+                    non_blocking=cuda_options["pin_memory"],
+                )
+                batch_raw_targets = batch_raw_targets.to(
+                    device,
+                    non_blocking=cuda_options["pin_memory"],
+                )
+                with torch.autocast(
+                    device_type=device.type,
+                    dtype=torch.float16,
+                    enabled=amp_enabled,
+                ):
+                    output = _checked_output(
+                        model,
+                        batch_histories,
+                        batch_covariates,
+                        batch_targets,
+                        horizon=horizon,
+                        teacher_forcing_ratio=0.0,
+                    )
+                    batch_loss = weighted_mse(
+                        output,
+                        batch_targets,
+                        raw_targets=batch_raw_targets,
+                        peak_threshold=peak_threshold,
+                        peak_weight=training.peak_loss_weight,
+                    )
                 if not torch.isfinite(batch_loss):
                     raise RuntimeError("Torch validation produced a non-finite loss.")
                 batch_size = batch_histories.shape[0]
                 validation_loss += float(batch_loss.item()) * batch_size
                 validation_samples += batch_size
         validation_loss /= validation_samples
+        scheduler.step(validation_loss)
 
         should_stop = False
-        if validation_loss < best_loss - training.min_delta:
+        retained_best = validation_loss < best_loss - training.min_delta
+        if retained_best:
             best_loss = validation_loss
             best_state = copy.deepcopy(model.state_dict())
             epochs_without_improvement = 0
@@ -382,6 +619,17 @@ def train_torch_model(
             epochs_without_improvement += 1
             if epochs_without_improvement >= training.patience:
                 should_stop = True
+        training_history.append(
+            TrainingEpoch(
+                epoch=epoch + 1,
+                training_loss=training_loss,
+                validation_loss=validation_loss,
+                best_validation_loss=best_loss,
+                learning_rate=float(optimizer.param_groups[0]["lr"]),
+                teacher_forcing_ratio=teacher_forcing,
+                retained_best=retained_best,
+            )
+        )
 
         epoch_progress.set_postfix(
             train_loss=f"{training_loss:.6f}",
@@ -389,6 +637,9 @@ def train_torch_model(
             best_loss=f"{best_loss:.6f}",
             patience=f"{epochs_without_improvement}/{training.patience}",
             device=device.type,
+            learning_rate=f"{optimizer.param_groups[0]['lr']:.6g}",
+            teacher_forcing=f"{teacher_forcing:.3f}",
+            amp="on" if amp_enabled else "off",
         )
         if should_stop:
             if training.progress:
@@ -407,4 +658,7 @@ def train_torch_model(
         history=history,
         horizon=horizon,
         feature_columns=windows.feature_columns,
+        preprocessing=preprocessing,
+        training_history=tuple(training_history),
+        mixed_precision_used=amp_enabled,
     )

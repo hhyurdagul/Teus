@@ -23,6 +23,7 @@ class DirectForecastWindows:
     """Multi-step samples with history, known covariates, and target horizons."""
 
     history_values: np.ndarray
+    history_times: np.ndarray
     future_covariates: np.ndarray
     targets: np.ndarray
     target_times: np.ndarray
@@ -174,6 +175,7 @@ def make_direct_forecast_windows(
     history_values = np.empty(
         (sample_count, history, len(feature_columns)), dtype=np.float64
     )
+    history_times = np.empty((sample_count, history), dtype=times.dtype)
     future_covariates = np.empty(
         (sample_count, horizon, covariate_count), dtype=np.float64
     )
@@ -184,12 +186,14 @@ def make_direct_forecast_windows(
         target_start = index + history
         target_end = target_start + horizon
         history_values[index] = values[index:target_start]
+        history_times[index] = times[index:target_start]
         future_covariates[index] = values[target_start:target_end, 1:]
         targets[index] = values[target_start:target_end, 0]
         target_times[index] = times[target_start:target_end]
 
     return DirectForecastWindows(
         history_values=history_values,
+        history_times=history_times,
         future_covariates=future_covariates,
         targets=targets,
         target_times=target_times,

@@ -6,6 +6,25 @@ from torch import nn
 from .model_registry import TorchModelSpec
 
 
+def _teacher_forcing_mask(
+    *,
+    batch_size: int,
+    horizon: int,
+    ratio: float,
+    targets: torch.Tensor | None,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Create per-sample scheduled-sampling decisions without CUDA sync."""
+
+    if targets is None:
+        return None
+    if ratio <= 0:
+        return torch.zeros((batch_size, horizon), dtype=torch.bool, device=device)
+    if ratio >= 1:
+        return torch.ones((batch_size, horizon), dtype=torch.bool, device=device)
+    return torch.rand((batch_size, horizon), device=device) < ratio
+
+
 class MLPForecaster(nn.Module):
     def __init__(
         self,
@@ -118,6 +137,13 @@ class Seq2SeqForecaster(nn.Module):
         _, hidden = self.encoder(history_values)
         previous = history_values[:, -1, :1]
         outputs: list[torch.Tensor] = []
+        teacher_mask = _teacher_forcing_mask(
+            batch_size=history_values.shape[0],
+            horizon=self.horizon,
+            ratio=teacher_forcing_ratio,
+            targets=targets,
+            device=history_values.device,
+        )
         for step in range(self.horizon):
             decoder_input = torch.cat(
                 (previous, future_covariates[:, step, :]), dim=1
@@ -125,13 +151,15 @@ class Seq2SeqForecaster(nn.Module):
             decoder_output, hidden = self.decoder(decoder_input, hidden)
             prediction = self.head(decoder_output[:, -1, :])
             outputs.append(prediction)
-            use_teacher = (
-                targets is not None
-                and teacher_forcing_ratio > 0
-                and torch.rand((), device=history_values.device).item()
-                < teacher_forcing_ratio
+            previous = (
+                torch.where(
+                    teacher_mask[:, step : step + 1],
+                    targets[:, step : step + 1],
+                    prediction,
+                )
+                if teacher_mask is not None
+                else prediction
             )
-            previous = targets[:, step : step + 1] if use_teacher else prediction
         return torch.cat(outputs, dim=1)
 
 
@@ -153,7 +181,7 @@ class AdditiveAttention(nn.Module):
         return torch.bmm(weights.unsqueeze(1), encoder_outputs).squeeze(1)
 
 
-class AttentionSeq2SeqForecaster(nn.Module):
+class LegacyAttentionSeq2SeqForecaster(nn.Module):
     def __init__(
         self,
         *,
@@ -191,6 +219,13 @@ class AttentionSeq2SeqForecaster(nn.Module):
         encoder_outputs, hidden = self.encoder(history_values)
         previous = history_values[:, -1, :1]
         outputs: list[torch.Tensor] = []
+        teacher_mask = _teacher_forcing_mask(
+            batch_size=history_values.shape[0],
+            horizon=self.horizon,
+            ratio=teacher_forcing_ratio,
+            targets=targets,
+            device=history_values.device,
+        )
         for step in range(self.horizon):
             context = self.attention(hidden[-1], encoder_outputs)
             decoder_input = torch.cat(
@@ -199,13 +234,99 @@ class AttentionSeq2SeqForecaster(nn.Module):
             decoder_output, hidden = self.decoder(decoder_input, hidden)
             prediction = self.head(decoder_output[:, -1, :])
             outputs.append(prediction)
-            use_teacher = (
-                targets is not None
-                and teacher_forcing_ratio > 0
-                and torch.rand((), device=history_values.device).item()
-                < teacher_forcing_ratio
+            previous = (
+                torch.where(
+                    teacher_mask[:, step : step + 1],
+                    targets[:, step : step + 1],
+                    prediction,
+                )
+                if teacher_mask is not None
+                else prediction
             )
-            previous = targets[:, step : step + 1] if use_teacher else prediction
+        return torch.cat(outputs, dim=1)
+
+
+class AttentionSeq2SeqForecaster(nn.Module):
+    """Bidirectional additive-attention encoder-decoder."""
+
+    def __init__(
+        self,
+        *,
+        horizon: int,
+        feature_count: int,
+        covariate_count: int,
+        hidden_dim: int,
+        num_layers: int,
+    ) -> None:
+        super().__init__()
+        self.horizon = horizon
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        decoder_dim = hidden_dim * 2
+        self.encoder = nn.GRU(
+            input_size=feature_count,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+        )
+        self.attention = AdditiveAttention(decoder_dim)
+        self.decoder = nn.GRU(
+            input_size=1 + covariate_count + decoder_dim,
+            hidden_size=decoder_dim,
+            num_layers=num_layers,
+            batch_first=True,
+        )
+        self.head = nn.Linear(decoder_dim * 2, 1)
+
+    def forward(
+        self,
+        history_values: torch.Tensor,
+        future_covariates: torch.Tensor,
+        *,
+        targets: torch.Tensor | None = None,
+        teacher_forcing_ratio: float = 0.0,
+    ) -> torch.Tensor:
+        encoder_outputs, encoder_hidden = self.encoder(history_values)
+        batch_size = history_values.shape[0]
+        paired_hidden = encoder_hidden.reshape(
+            self.num_layers,
+            2,
+            batch_size,
+            self.hidden_dim,
+        )
+        hidden = torch.cat(
+            (paired_hidden[:, 0], paired_hidden[:, 1]),
+            dim=2,
+        )
+        previous = history_values[:, -1, :1]
+        outputs: list[torch.Tensor] = []
+        teacher_mask = _teacher_forcing_mask(
+            batch_size=history_values.shape[0],
+            horizon=self.horizon,
+            ratio=teacher_forcing_ratio,
+            targets=targets,
+            device=history_values.device,
+        )
+        for step in range(self.horizon):
+            context = self.attention(hidden[-1], encoder_outputs)
+            decoder_input = torch.cat(
+                (previous, future_covariates[:, step, :], context), dim=1
+            ).unsqueeze(1)
+            decoder_output, hidden = self.decoder(decoder_input, hidden)
+            prediction = self.head(
+                torch.cat((decoder_output[:, -1, :], context), dim=1)
+            )
+            outputs.append(prediction)
+            previous = (
+                torch.where(
+                    teacher_mask[:, step : step + 1],
+                    targets[:, step : step + 1],
+                    prediction,
+                )
+                if teacher_mask is not None
+                else prediction
+            )
         return torch.cat(outputs, dim=1)
 
 
@@ -223,6 +344,8 @@ def build_torch_model(
         raise ValueError(
             "Model dimensions must be positive and covariates non-negative."
         )
+    if spec.name != "attention_seq2seq" and spec.architecture_version != 1:
+        raise ValueError(f"{spec.name} architecture_version must be 1.")
 
     common = {
         "horizon": horizon,
@@ -243,5 +366,11 @@ def build_torch_model(
     if spec.name == "seq2seq":
         return Seq2SeqForecaster(num_layers=spec.num_layers or 1, **common)
     if spec.name == "attention_seq2seq":
+        if spec.architecture_version == 1:
+            return LegacyAttentionSeq2SeqForecaster(
+                num_layers=spec.num_layers or 1, **common
+            )
+        if spec.architecture_version != 2:
+            raise ValueError("attention_seq2seq architecture_version must be 1 or 2.")
         return AttentionSeq2SeqForecaster(num_layers=spec.num_layers or 1, **common)
     raise KeyError(f"Unsupported Torch model specification: {spec.name!r}.")

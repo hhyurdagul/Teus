@@ -11,6 +11,7 @@ class TorchModelSpec:
     name: str
     hidden_dim: int = 128
     num_layers: int | None = None
+    architecture_version: int = 1
 
 
 class TorchModelRegistry:
@@ -23,6 +24,7 @@ class TorchModelRegistry:
         "mlp": frozenset({"hidden_dim"}),
         "seq2seq": frozenset({"hidden_dim", "num_layers"}),
     }
+    _small_recurrent_defaults = frozenset({"attention_seq2seq", "lstm"})
 
     def list(self) -> tuple[str, ...]:
         """Return curated model names in deterministic order."""
@@ -46,7 +48,8 @@ class TorchModelRegistry:
                 f"Model {name!r} does not accept overrides: {', '.join(unsupported)}."
             )
 
-        hidden_dim = overrides.get("hidden_dim", 128)
+        default_hidden_dim = 64 if name in self._small_recurrent_defaults else 128
+        hidden_dim = overrides.get("hidden_dim", default_hidden_dim)
         if (
             not isinstance(hidden_dim, int)
             or isinstance(hidden_dim, bool)
@@ -56,7 +59,8 @@ class TorchModelRegistry:
 
         num_layers: int | None = None
         if "num_layers" in accepted:
-            num_layers = overrides.get("num_layers", 2)
+            default_num_layers = 1 if name in self._small_recurrent_defaults else 2
+            num_layers = overrides.get("num_layers", default_num_layers)
             if (
                 not isinstance(num_layers, int)
                 or isinstance(num_layers, bool)
@@ -68,4 +72,5 @@ class TorchModelRegistry:
             name=name,
             hidden_dim=hidden_dim,
             num_layers=num_layers,
+            architecture_version=2 if name == "attention_seq2seq" else 1,
         )

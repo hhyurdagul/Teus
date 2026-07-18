@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -26,7 +26,9 @@ from matplotlib.figure import Figure
 from teus.forecasting.model_registry import TorchModelSpec
 from teus.forecasting.torch_models import build_torch_model
 
+from .input_contract import make_input_contract, resolve_input_contract
 from .reporting import write_checkpoint_dashboard, write_run_report
+from .torch_preprocessing import CALENDAR_COLUMNS, TorchPreprocessingState
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,20 @@ class ArtifactStore:
                     "means": model.stats.means.tolist(),
                     "scales": model.stats.scales.tolist(),
                 },
+                "preprocessing": {
+                    "feature_columns": list(model.preprocessing.feature_columns),
+                    "log1p_columns": list(model.preprocessing.log1p_columns),
+                    "calendar_features": model.preprocessing.calendar_features,
+                    "calendar_columns": (
+                        list(CALENDAR_COLUMNS)
+                        if model.preprocessing.calendar_features
+                        else []
+                    ),
+                    "means": model.preprocessing.means.tolist(),
+                    "scales": model.preprocessing.scales.tolist(),
+                },
+                "training_history": [asdict(epoch) for epoch in model.training_history],
+                "mixed_precision_used": model.mixed_precision_used,
             }
         else:
             model_path = target / "model.joblib"
@@ -148,6 +164,7 @@ class ArtifactStore:
         from .torch_training import (
             FittedTorchModel,
             StandardizationStats,
+            TrainingEpoch,
         )
 
         supplied = Path(path)
@@ -184,9 +201,37 @@ class ArtifactStore:
             horizon = int(manifest["horizon"])
             feature_columns = tuple(manifest["feature_columns"])
             scaler = manifest["scaler"]
+            preprocessing_manifest = manifest.get("preprocessing")
+            if preprocessing_manifest is None:
+                preprocessing = TorchPreprocessingState(
+                    feature_columns=feature_columns,
+                    log1p_columns=(),
+                    calendar_features=False,
+                    means=scaler["means"],
+                    scales=scaler["scales"],
+                )
+            else:
+                preprocessing = TorchPreprocessingState(
+                    feature_columns=tuple(preprocessing_manifest["feature_columns"]),
+                    log1p_columns=tuple(
+                        preprocessing_manifest.get("log1p_columns", ())
+                    ),
+                    calendar_features=bool(
+                        preprocessing_manifest.get("calendar_features", False)
+                    ),
+                    means=preprocessing_manifest["means"],
+                    scales=preprocessing_manifest["scales"],
+                )
+                if preprocessing.feature_columns != feature_columns:
+                    raise ValueError(
+                        "Checkpoint preprocessing columns do not match feature_columns."
+                    )
             stats = StandardizationStats(
-                means=scaler["means"],
-                scales=scaler["scales"],
+                means=preprocessing.means,
+                scales=preprocessing.scales,
+            )
+            training_history = tuple(
+                TrainingEpoch(**epoch) for epoch in manifest.get("training_history", ())
             )
             weights_path = root / manifest["weights_file"]
         except (KeyError, TypeError, ValueError) as error:
@@ -198,8 +243,8 @@ class ArtifactStore:
             spec,
             history=history,
             horizon=horizon,
-            feature_count=len(feature_columns),
-            covariate_count=len(feature_columns) - 1,
+            feature_count=preprocessing.model_feature_count,
+            covariate_count=preprocessing.model_feature_count - 1,
         )
         state = torch.load(weights_path, map_location="cpu", weights_only=True)
         module.load_state_dict(state)
@@ -210,6 +255,9 @@ class ArtifactStore:
             history=history,
             horizon=horizon,
             feature_columns=feature_columns,
+            preprocessing=preprocessing,
+            training_history=training_history,
+            mixed_precision_used=bool(manifest.get("mixed_precision_used", False)),
         )
 
     def archive_run(
@@ -230,6 +278,10 @@ class ArtifactStore:
         staging_dir = self.config.runs_dir / f".{run_id}.tmp-{uuid4().hex}"
         data_fingerprint = fingerprint_dataframe(data)
         scope = self.dataset_scope(data_fingerprint)
+        input_contract = make_input_contract(
+            target_column=str(run_parameters["target_col"]),
+            required_covariates=tuple(run_parameters["covariate_cols"]),
+        )
         try:
             staging_dir.mkdir(parents=True, exist_ok=False)
             result.events.write_parquet(staging_dir / "events.parquet")
@@ -272,6 +324,7 @@ class ArtifactStore:
                     "event_discharge_threshold": float(
                         event_metric["discharge_threshold"]
                     ),
+                    "input_contract": input_contract,
                     "dataset_scope": scope,
                 }
                 self.write_model(
@@ -279,6 +332,28 @@ class ArtifactStore:
                     staging_dir / model_relative,
                     metadata=model_metadata,
                 )
+                training_artifacts: dict[str, Path] = {}
+                training_history = tuple(getattr(fitted, "training_history", ()))
+                if training_history:
+                    training_frame = pl.DataFrame(
+                        [asdict(epoch) for epoch in training_history]
+                    )
+                    history_parquet = (
+                        Path("events") / event_id / "training_history.parquet"
+                    )
+                    history_csv = Path("events") / event_id / "training_history.csv"
+                    training_plot = Path("events") / event_id / "training.png"
+                    training_frame.write_parquet(staging_dir / history_parquet)
+                    training_frame.write_csv(staging_dir / history_csv)
+                    self._plot_training_history(
+                        training_frame,
+                        staging_dir / training_plot,
+                    )
+                    training_artifacts = {
+                        "training_history_parquet": history_parquet,
+                        "training_history_csv": history_csv,
+                        "training_plot": training_plot,
+                    }
                 event_manifests.append(
                     {
                         "event_id": event_id,
@@ -294,6 +369,7 @@ class ArtifactStore:
                         ),
                         "model_path": model_relative,
                         "forecast_plot": Path("events") / event_id / "forecast.png",
+                        **training_artifacts,
                     }
                 )
 
@@ -305,6 +381,7 @@ class ArtifactStore:
                 "model_name": model_name,
                 "history": int(run_parameters["history"]),
                 "horizon": int(run_parameters["horizon"]),
+                "input_contract": input_contract,
                 "dataset": {
                     "label": self.config.dataset_label,
                     "fingerprint": data_fingerprint,
@@ -359,7 +436,7 @@ class ArtifactStore:
     def promote_run(
         self, artifacts: RunArtifacts
     ) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
-        """Promote strict per-event RMSE improvements and refresh comparisons."""
+        """Promote per-event MAPE/RMSE improvements and refresh comparisons."""
 
         run_manifest_path = artifacts.run_dir / "manifest.json"
         try:
@@ -384,8 +461,17 @@ class ArtifactStore:
             identity = _slug(f"{run_manifest['family']}-{run_manifest['model_name']}")
             checkpoint_dir = event_root / identity
             candidate_rmse = float(event["rmse"])
-            existing_rmse = self._checkpoint_rmse(checkpoint_dir)
-            if existing_rmse is not None and candidate_rmse >= existing_rmse:
+            candidate_mape = event.get("mape")
+            candidate_mape_count = int(event.get("mape_count", 0))
+            if (
+                candidate_mape is None
+                or not np.isfinite(float(candidate_mape))
+                or candidate_mape_count <= 0
+            ):
+                continue
+            candidate_score = (float(candidate_mape), candidate_rmse)
+            existing_score = self._checkpoint_score(checkpoint_dir)
+            if existing_score is not None and candidate_score >= existing_score:
                 continue
 
             event_predictions = predictions.filter(
@@ -421,6 +507,7 @@ class ArtifactStore:
                         "horizon": run_manifest["horizon"],
                         "dataset": dataset,
                         "run_parameters": run_parameters,
+                        "input_contract": resolve_input_contract(run_manifest),
                     }
                 )
                 self._write_json(
@@ -451,6 +538,8 @@ class ArtifactStore:
         event_id: str | None = None,
         history: int | None = None,
         horizon: int | None = None,
+        input_mode: str | None = None,
+        required_covariates: Sequence[str] | None = None,
     ) -> pl.DataFrame:
         """List promoted checkpoints, optionally filtered by their metadata."""
 
@@ -465,6 +554,7 @@ class ArtifactStore:
             if manifest.get("checkpoint_kind") != "best_model":
                 continue
             dataset = manifest.get("dataset", {})
+            input_contract = resolve_input_contract(manifest)
             row = {
                 "dataset_label": dataset.get("label"),
                 "data_fingerprint": dataset.get("fingerprint"),
@@ -473,6 +563,10 @@ class ArtifactStore:
                 "event_id": manifest.get("event_id"),
                 "history": manifest.get("history"),
                 "horizon": manifest.get("horizon"),
+                "input_mode": input_contract["input_mode"],
+                "target_column": input_contract["target_column"],
+                "required_covariates": input_contract["required_covariates"],
+                "feature_columns": input_contract["feature_columns"],
                 "rmse": manifest.get("event_rmse"),
                 "mape": manifest.get("event_mape"),
                 "mape_count": manifest.get("event_mape_count"),
@@ -488,9 +582,13 @@ class ArtifactStore:
                 "event_id": event_id,
                 "history": history,
                 "horizon": horizon,
+                "input_mode": input_mode,
             }
             if all(
                 value is None or row[key] == value for key, value in filters.items()
+            ) and (
+                required_covariates is None
+                or tuple(row["required_covariates"]) == tuple(required_covariates)
             ):
                 rows.append(row)
         return (
@@ -512,6 +610,8 @@ class ArtifactStore:
         dataset_label: str | None = None,
         data_fingerprint: str | None = None,
         family: str | None = None,
+        input_mode: str | None = None,
+        required_covariates: Sequence[str] | None = None,
     ) -> object:
         """Load one unambiguous promoted checkpoint selected by metadata."""
 
@@ -523,23 +623,33 @@ class ArtifactStore:
             event_id=event_id,
             history=history,
             horizon=horizon,
+            input_mode=input_mode,
+            required_covariates=required_covariates,
         )
         if matches.is_empty():
             raise KeyError("No best checkpoint matches the requested metadata.")
         if matches.height > 1:
             raise ValueError(
                 "Best checkpoint selection is ambiguous; provide dataset_label, "
-                "data_fingerprint, or family."
+                "data_fingerprint, family, input_mode, or required_covariates."
             )
         return self.load_checkpoint(matches[0, "checkpoint_path"])
 
     @staticmethod
-    def _checkpoint_rmse(checkpoint_dir: Path) -> float | None:
+    def _checkpoint_score(
+        checkpoint_dir: Path,
+    ) -> tuple[float, float] | None:
         manifest_path = checkpoint_dir / "manifest.json"
         if not manifest_path.is_file():
             return None
         try:
-            return float(json.loads(manifest_path.read_text())["event_rmse"])
+            manifest = json.loads(manifest_path.read_text())
+            rmse = float(manifest["event_rmse"])
+            mape = manifest.get("event_mape")
+            mape_count = int(manifest.get("event_mape_count", 0))
+            if mape is None or not np.isfinite(float(mape)) or mape_count <= 0:
+                return (float("inf"), rmse)
+            return (float(mape), rmse)
         except (
             OSError,
             json.JSONDecodeError,
@@ -552,11 +662,12 @@ class ArtifactStore:
     @staticmethod
     def _checkpoint_scope(run_manifest: Mapping[str, object]) -> str:
         dataset = run_manifest["dataset"]
+        input_contract = resolve_input_contract(run_manifest)
         parameters = run_manifest["run_parameters"]
         column_metadata = {
             "time_col": parameters["time_col"],
-            "target_col": parameters["target_col"],
-            "covariate_cols": parameters["covariate_cols"],
+            "target_col": input_contract["target_column"],
+            "covariate_cols": input_contract["required_covariates"],
         }
         encoded = json.dumps(column_metadata, sort_keys=True).encode()
         columns_digest = hashlib.sha256(encoded).hexdigest()[:8]
@@ -590,6 +701,7 @@ class ArtifactStore:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if manifest.get("checkpoint_kind") != "best_model":
                 continue
+            input_contract = resolve_input_contract(manifest)
             label = f"{str(manifest['family']).upper()}: {manifest['model_name']}"
             checkpoint_predictions = (
                 pl.read_parquet(predictions_path)
@@ -609,6 +721,10 @@ class ArtifactStore:
                     ).alias("discharge_threshold"),
                     pl.lit(manifest["run_id"]).alias("run_id"),
                     pl.lit(checkpoint.as_posix()).alias("checkpoint_path"),
+                    pl.lit(input_contract["input_mode"]).alias("input_mode"),
+                    pl.lit(input_contract["required_covariates"]).alias(
+                        "required_covariates"
+                    ),
                 )
             )
             rows.append(checkpoint_predictions)
@@ -623,6 +739,7 @@ class ArtifactStore:
                     "discharge_threshold": manifest.get("event_discharge_threshold"),
                     "run_id": manifest["run_id"],
                     "checkpoint_path": checkpoint,
+                    "input_contract": input_contract,
                 }
             )
         if not rows:
@@ -723,6 +840,36 @@ class ArtifactStore:
         axis.grid(alpha=0.25)
         axis.legend()
         figure.autofmt_xdate()
+        figure.savefig(destination, dpi=150)
+        figure.clear()
+
+    @staticmethod
+    def _plot_training_history(history: pl.DataFrame, destination: Path) -> None:
+        figure = Figure(figsize=(10, 5), constrained_layout=True)
+        FigureCanvasAgg(figure)
+        axis = figure.subplots()
+        epochs = history["epoch"].to_list()
+        axis.plot(
+            epochs,
+            history["training_loss"].to_list(),
+            label="Training loss",
+        )
+        axis.plot(
+            epochs,
+            history["validation_loss"].to_list(),
+            label="Validation loss",
+        )
+        axis.plot(
+            epochs,
+            history["best_validation_loss"].to_list(),
+            label="Best validation loss",
+            linestyle="--",
+        )
+        axis.set_title("Torch training history")
+        axis.set_xlabel("Epoch")
+        axis.set_ylabel("Weighted loss")
+        axis.grid(alpha=0.25)
+        axis.legend()
         figure.savefig(destination, dpi=150)
         figure.clear()
 
