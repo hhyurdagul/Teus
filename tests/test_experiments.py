@@ -89,7 +89,7 @@ def test_metric_row_rejects_scope_without_extreme_discharge() -> None:
         )
 
 
-def test_peak_ranges_select_strongest_centered_windows_per_horizon() -> None:
+def test_peak_ranges_select_latest_non_overlapping_centered_windows() -> None:
     data = overlapping_peak_frame()
 
     short = build_peak_date_ranges(
@@ -105,8 +105,14 @@ def test_peak_ranges_select_strongest_centered_windows_per_horizon() -> None:
         peak_quantile=0.95,
     )
 
-    assert set(short["peak_value"]) == {100.0, 90.0}
-    assert set(long["peak_value"]) == {100.0, 80.0}
+    expected_peak_times = {
+        datetime(2024, 1, 1) + timedelta(hours=140),
+        datetime(2024, 1, 1) + timedelta(hours=240),
+    }
+    assert set(short["peak_time"]) == expected_peak_times
+    assert set(long["peak_time"]) == expected_peak_times
+    assert set(short["peak_value"]) == {90.0, 80.0}
+    assert set(long["peak_value"]) == {90.0, 80.0}
     assert all(
         end - start == timedelta(hours=23)
         for start, end in short.select("range_start", "range_end").iter_rows()
@@ -128,7 +134,7 @@ def test_peak_ranges_reject_conflicting_range_units() -> None:
         )
 
 
-def test_run_experiment_selects_largest_event_not_latest() -> None:
+def test_run_experiment_selects_latest_event_not_largest() -> None:
     estimator = LinearRegression()
     result = run_ml_experiment(
         model=estimator,
@@ -141,7 +147,8 @@ def test_run_experiment_selects_largest_event_not_latest() -> None:
     )
 
     assert result.events.height == 1
-    assert result.events[0, "peak_value"] == 100.0
+    assert result.events[0, "peak_value"] == 50.0
+    assert result.events[0, "peak_time"] == datetime(2024, 1, 15, 12)
     assert result.predictions.height == 72
     assert result.predictions["step"].to_list() == list(range(1, 73))
     assert result.metrics["scope"].to_list() == ["event", "overall"]
@@ -310,8 +317,8 @@ def test_torch_models_use_the_shared_event_result_pipeline(model_name: str) -> N
     )
 
     assert result.events.height == 1
-    assert result.events[0, "peak_value"] == 100.0
-    assert result.events[0, "train_samples"] == 121
+    assert result.events[0, "peak_value"] == 50.0
+    assert result.events[0, "train_samples"] == 217
     assert result.predictions.columns == [
         "backtest_id",
         "peak_time",

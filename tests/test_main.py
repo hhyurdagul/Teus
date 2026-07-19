@@ -50,7 +50,7 @@ def test_main_runs_literal_matrix_and_continues_after_failure(
         load_calls = 0
 
         def list(self) -> tuple[str, ...]:
-            return ("station",)
+            return ("E13A031", "D22A082", "D22A114", "D13A074", "D08A084")
 
         def load(self, name: str) -> str:
             self.load_calls += 1
@@ -76,11 +76,11 @@ def test_main_runs_literal_matrix_and_continues_after_failure(
     main_module.main()
 
     calls = ml_calls + torch_calls
-    assert datasets.load_calls == 4
+    assert datasets.load_calls == 5
     assert len(ml_calls) == 12
-    assert len(torch_calls) == 12
+    assert len(torch_calls) == 16
     assert {call["horizon"] for call in calls} == {72}
-    assert {call["covariate_cols"] for call in calls} == {()}
+    assert {call["covariate_cols"] for call in calls} == {("Yagis",)}
     assert {type(call["model"]).__name__ for call in ml_calls} == {
         "LinearRegression",
         "XGBRegressor",
@@ -108,9 +108,24 @@ def test_main_runs_literal_matrix_and_continues_after_failure(
     }
     assert all(
         call["training"].epochs
-        == (20 if call["model"].name == "attention_seq2seq" else 100)
+        == (50 if call["model"].name == "attention_seq2seq" else 100)
         for call in torch_calls
     )
+    pooled_calls = [call for call in torch_calls if call.get("pooling") is not None]
+    per_station_calls = [call for call in torch_calls if call.get("pooling") is None]
+    assert len(pooled_calls) == 4
+    assert len(per_station_calls) == 12
+    assert {call["model"].name for call in pooled_calls} == {
+        "attention_seq2seq"
+    }
+    assert all(
+        call["station_label"] == call["artifacts"].dataset_label
+        for call in pooled_calls
+    )
+    assert {call["pooling"].train_stride for call in pooled_calls} == {2}
+    assert {
+        tuple(sorted(call["pooling"].frames)) for call in pooled_calls
+    } == {("D08A084", "D13A074", "D22A082", "D22A114", "E13A031")}
     recurrent_models = [
         call["model"]
         for call in torch_calls
@@ -119,10 +134,61 @@ def test_main_runs_literal_matrix_and_continues_after_failure(
     assert all(model.hidden_dim == 64 for model in recurrent_models)
     assert all(model.num_layers == 1 for model in recurrent_models)
     assert {
-        call["model"].name: call["training"].batch_size for call in torch_calls
-    } == {
-        "mlp": 1024,
-        "lstm": 512,
-        "attention_seq2seq": 256,
-    }
+        call["training"].batch_size
+        for call in torch_calls
+        if call["model"].name == "mlp"
+    } == {1024}
+    assert {
+        call["training"].batch_size
+        for call in torch_calls
+        if call["model"].name == "lstm"
+    } == {512}
+    assert {
+        call["training"].batch_size
+        for call in torch_calls
+        if call["model"].name == "attention_seq2seq"
+    } == {256}
     assert "broken model" in capsys.readouterr().out
+
+
+def test_run_pooled_runs_only_the_pooled_torch_configuration(
+    main_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Registry:
+        def list(self) -> tuple[str, ...]:
+            return ("E13A031", "D22A082", "D22A114", "D13A074", "D08A084")
+
+        def load(self, name: str) -> str:
+            return f"data:{name}"
+
+    monkeypatch.setattr(main_module, "DatasetRegistry", lambda root: Registry())
+    ml_calls: list[dict[str, object]] = []
+    torch_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        main_module, "run_ml_experiment", lambda **kwargs: ml_calls.append(kwargs)
+    )
+    monkeypatch.setattr(
+        main_module,
+        "run_torch_experiment",
+        lambda **kwargs: torch_calls.append(kwargs),
+    )
+
+    main_module.run_pooled(train_stride=4, epochs=9)
+
+    assert not ml_calls
+    assert len(torch_calls) == 4
+    assert {call["model"].name for call in torch_calls} == {"attention_seq2seq"}
+    assert {call["covariate_cols"] for call in torch_calls} == {("Yagis",)}
+    assert all(call["pooling"].train_stride == 4 for call in torch_calls)
+    assert all(call["training"].epochs == 9 for call in torch_calls)
+    assert [call["station_label"] for call in torch_calls] == [
+        "E13A031",
+        "D22A082",
+        "D22A114",
+        "D13A074",
+    ]
+    assert all(
+        call["station_label"] == call["artifacts"].dataset_label
+        for call in torch_calls
+    )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import numpy as np
@@ -175,6 +175,140 @@ def fit_preprocessing(
         means=means,
         scales=scales,
     )
+
+
+@dataclass(frozen=True)
+class PooledPreprocessingState:
+    """Per-station fitted transforms for one pooled multi-station model."""
+
+    stations: tuple[str, ...]
+    states: dict[str, TorchPreprocessingState]
+    target_station: str
+    training_windows: dict[str, int] = field(default_factory=dict)
+    validation_windows: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        stations = tuple(self.stations)
+        if not stations:
+            raise ValueError("stations must not be empty.")
+        if len(set(stations)) != len(stations):
+            raise ValueError("stations must not contain duplicates.")
+        if set(self.states) != set(stations):
+            raise ValueError("states must cover exactly the pooled stations.")
+        if self.target_station not in self.states:
+            raise ValueError("target_station must be one of the pooled stations.")
+        contracts = {state.feature_columns for state in self.states.values()}
+        if len(contracts) != 1:
+            raise ValueError("All station states must share one feature contract.")
+        for label, counts in (
+            ("training_windows", self.training_windows),
+            ("validation_windows", self.validation_windows),
+        ):
+            if counts and set(counts) != set(stations):
+                raise ValueError(f"{label} must cover exactly the pooled stations.")
+            if any(
+                not isinstance(count, int)
+                or isinstance(count, bool)
+                or count < 1
+                for count in counts.values()
+            ):
+                raise ValueError(f"{label} values must be positive integers.")
+        object.__setattr__(self, "stations", stations)
+        object.__setattr__(self, "training_windows", dict(self.training_windows))
+        object.__setattr__(self, "validation_windows", dict(self.validation_windows))
+
+    @property
+    def station_count(self) -> int:
+        return len(self.stations)
+
+    @property
+    def target_state(self) -> TorchPreprocessingState:
+        return self.states[self.target_station]
+
+    @property
+    def training_sample_count(self) -> int:
+        return sum(self.training_windows.values())
+
+    @property
+    def validation_sample_count(self) -> int:
+        return sum(self.validation_windows.values())
+
+    def station_index(self, station: str) -> int:
+        return self.stations.index(station)
+
+
+def fit_series_preprocessing(
+    values: np.ndarray,
+    times: np.ndarray,
+    *,
+    row_count: int,
+    feature_columns: Sequence[str],
+    log1p_columns: Sequence[str] = (),
+    calendar_features: bool = False,
+) -> TorchPreprocessingState:
+    """Fit transforms on the first ``row_count`` chronological series rows.
+
+    For contiguous stride-1 windows this matches ``fit_preprocessing``: the
+    unique rows seen by optimization are exactly the series prefix covering
+    the first history block plus every training window's first target row.
+    """
+
+    if row_count < 1 or row_count > values.shape[0]:
+        raise ValueError("row_count must select a non-empty series prefix.")
+    columns = tuple(feature_columns)
+    logs = tuple(log1p_columns)
+    unknown = sorted(set(logs) - set(columns))
+    if unknown:
+        raise ValueError(f"Unknown log1p columns: {', '.join(unknown)}.")
+    transformed = _transform_columns(values[:row_count], columns, frozenset(logs))
+    transformed = _append_calendar(
+        transformed,
+        np.asarray(times)[:row_count],
+        enabled=calendar_features,
+    )
+    means = transformed.mean(axis=0)
+    scales = transformed.std(axis=0)
+    scales[scales == 0] = 1.0
+    return TorchPreprocessingState(
+        feature_columns=columns,
+        log1p_columns=logs,
+        calendar_features=calendar_features,
+        means=means,
+        scales=scales,
+    )
+
+
+def transform_series(
+    values: np.ndarray,
+    times: np.ndarray,
+    state: TorchPreprocessingState,
+) -> np.ndarray:
+    """Return one station's fully transformed and standardized series rows."""
+
+    transformed = _transform_columns(
+        values, state.feature_columns, frozenset(state.log1p_columns)
+    )
+    transformed = _append_calendar(
+        transformed,
+        np.asarray(times),
+        enabled=state.calendar_features,
+    )
+    return (transformed - state.means) / state.scales
+
+
+def append_station_onehot(
+    values: np.ndarray,
+    *,
+    station_index: int,
+    station_count: int,
+) -> np.ndarray:
+    """Append constant station indicator columns along the last axis."""
+
+    if not 0 <= station_index < station_count:
+        raise ValueError("station_index must be within station_count.")
+    onehot = np.zeros((*values.shape[:-1], station_count), dtype=values.dtype)
+    onehot[..., station_index] = 1.0
+    return np.concatenate((values, onehot), axis=-1)
 
 
 def transform_windows(

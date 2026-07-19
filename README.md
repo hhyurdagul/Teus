@@ -83,6 +83,32 @@ also pin host memory, use non-blocking transfers, and select fused Adam.
 Set `progress=False` on `run_ml_experiment` or `TorchTrainingConfig` to keep
 automated runs silent.
 
+### Pooled attention model
+
+`attention_seq2seq_pool` uses the same attention Seq2Seq architecture while
+training one target-station checkpoint from a balanced multi-station corpus.
+At each backtest event, every station is cut off without future leakage and
+contributes the same number of its most-recent valid windows. The shortest
+eligible station determines that number, so stations with longer historical
+ranges cannot dominate training. Validation windows are balanced in the same
+way.
+
+Each station retains its own target/covariate preprocessing statistics, peak
+loss threshold, and station identity input. Saved checkpoints record the
+stations and actual optimizer/validation window counts. The `_pool` suffix is
+part of the run and checkpoint identity, so ordinary `attention_seq2seq` and
+`attention_seq2seq_pool` compete as separate models in artifacts, comparisons,
+and API champion selection.
+
+`main.py` runs this pooled attention variant once per target dataset alongside
+the ordinary models. To run only pooled attention:
+
+```python
+from main import run_pooled
+
+run_pooled(train_stride=4, epochs=100, backtest_count=2)
+```
+
 Metrics include MAE, RMSE, R², and thresholded MAPE. MAPE uses only observations
 where the actual discharge is strictly above
 `data[target_col].quantile(peak_quantile)`, matching event detection. The
@@ -106,6 +132,10 @@ not regenerated automatically.
 `backtest_count` is a maximum, not a quota. If 50 backtests are requested but
 only 12 non-overlapping events exceed the selected threshold and have enough
 history plus a complete forecast horizon, the result contains those 12 events.
+When the count is capped, Teus selects the latest eligible peak first and works
+backward in time, removing overlapping windows after each selection. Returned
+events remain chronological so every later backtest uses a larger expanding
+training window.
 Teus never splits ranges or relaxes `peak_quantile` to reach the requested
 count. If no event qualifies, the runner raises `ValueError` before training or
 creating artifacts.
@@ -198,13 +228,80 @@ model = store.load_best(
 `load_checkpoint(path)` is available when the exact checkpoint directory is
 already known. Only load trusted local checkpoints.
 
+## Forecast API
+
+The internal FastAPI service discovers datasets and checkpoint manifests at
+runtime. Start it with:
+
+```bash
+uv run teus-api
+```
+
+The default address is `http://127.0.0.1:8000`; interactive OpenAPI
+documentation is available at `/docs`. The following environment variables
+override serving locations and process settings:
+
+- `TEUS_DATA_DIR` (default `data/overprocessed`)
+- `TEUS_CHECKPOINTS_DIR` (default `checkpoints`)
+- `TEUS_SERVING_HORIZON` (default `72`)
+- `TEUS_API_HOST` and `TEUS_API_PORT`
+
+The service exposes:
+
+- `GET /health`
+- `GET /v1/models`
+- `GET /v1/models/{dataset}`
+- `POST /v1/forecasts/{dataset}`
+- `POST /v1/forecasts/{dataset}/latest`
+
+Explicit forecasts use timestamped records with a dynamic value map:
+
+```json
+{
+  "history": [
+    {
+      "timestamp": "2024-03-01T00:00:00",
+      "values": {"Debi": 12.4, "Yagis": 0.3}
+    }
+  ],
+  "future_covariates": [
+    {
+      "timestamp": "2024-03-08T00:00:00",
+      "values": {"Yagis": 1.2}
+    }
+  ]
+}
+```
+
+History may be longer than the selected model requires; the API uses its
+required trailing rows. Future covariates must contain exactly the selected
+horizon, start one hour after history, and remain continuous hourly values.
+Omit `future_covariates` when rainfall or other future features are
+unavailable. The `/latest` endpoint reads history from the registered Parquet
+dataset and accepts the same optional future-covariate list.
+
+Champion selection is automatic and does not contain fixed dataset or model
+names. For each input contract, models are compared across their event
+checkpoints using qualifying-observation-count-weighted threshold MAPE, then
+mean event RMSE. The newest event checkpoint of the winning identity is served.
+When feature values are supplied, all compatible univariate and multivariate
+champions compete; without future rain, rain-dependent checkpoints are
+ineligible.
+
+Manifest changes are detected before requests. A newly winning checkpoint is
+loaded and validated before atomically replacing the cached model. If it is
+broken, the previous compatible model for the same dataset fingerprint remains
+active and the model endpoint reports the refresh error. If the registered
+dataset changes, checkpoints from its old fingerprint are never used.
+
 ## Full experiment matrix
 
 Running `main.py` executes the four literal datasets `E13A031`, `D22A082`,
-`D22A114`, and `D13A074` at a 72-hour horizon in target-only mode. It runs all
-three configured classical models and the `mlp`, `lstm`, and
-`attention_seq2seq` Torch models, for 24 runs total. Each run evaluates at most
-two events. MLP/LSTM receive 100 epochs and attention receives 20. Main uses
-batch sizes 1024, 512, and 256 for MLP, LSTM, and attention respectively; LSTM
-and attention both use their 64-unit, one-layer defaults. Individual failures
-do not stop the remaining runs.
+`D22A114`, and `D13A074` at a 72-hour horizon with rainfall. It runs all three
+configured classical models, the ordinary `mlp`, `lstm`, and
+`attention_seq2seq` Torch models, plus `attention_seq2seq_pool`, for 28 runs
+total. Each run evaluates at most two events. MLP/LSTM receive 100 epochs and
+both attention variants receive 50. Main uses batch sizes 1024, 512, and 256
+for MLP, LSTM, and attention respectively; LSTM and attention use their
+64-unit, one-layer defaults. Individual failures do not stop the remaining
+runs.

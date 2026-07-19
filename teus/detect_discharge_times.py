@@ -21,11 +21,11 @@ def build_peak_date_ranges(
     peak_quantile: float = 0.99,
     minimum_range_start: datetime | None = None,
 ) -> pl.DataFrame:
-    """Return strongest centered extreme-flow windows in chronological order.
+    """Return latest centered extreme-flow windows in chronological order.
 
-    After selecting the largest remaining value, rows inside its centered window
-    are removed from a temporary selection frame. ``n_ranges=None`` returns every
-    available above-threshold window.
+    After selecting the newest remaining peak, rows inside its centered window
+    are removed from a temporary selection frame. ``n_ranges=None`` returns
+    every available above-threshold window.
     """
 
     if range_days is not None and range_hours is not None:
@@ -71,7 +71,7 @@ def build_peak_date_ranges(
     before_peak = range_hours // 2
     while not remaining.is_empty():
         peak_time, peak_value = remaining.sort(
-            ["peak_value", "peak_time"], descending=[True, False]
+            ["peak_time", "peak_value"], descending=[True, True]
         ).row(0)
         range_start = peak_time - timedelta(hours=before_peak)
         range_end = range_start + timedelta(hours=range_hours - 1)

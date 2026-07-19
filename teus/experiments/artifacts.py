@@ -28,7 +28,11 @@ from teus.forecasting.torch_models import build_torch_model
 
 from .input_contract import make_input_contract, resolve_input_contract
 from .reporting import write_checkpoint_dashboard, write_run_report
-from .torch_preprocessing import CALENDAR_COLUMNS, TorchPreprocessingState
+from .torch_preprocessing import (
+    CALENDAR_COLUMNS,
+    PooledPreprocessingState,
+    TorchPreprocessingState,
+)
 
 
 @dataclass(frozen=True)
@@ -144,6 +148,22 @@ class ArtifactStore:
                 "training_history": [asdict(epoch) for epoch in model.training_history],
                 "mixed_precision_used": model.mixed_precision_used,
             }
+            if model.pooled is not None:
+                manifest["pooled"] = {
+                    "stations": list(model.pooled.stations),
+                    "target_station": model.pooled.target_station,
+                    "training_windows": model.pooled.training_windows,
+                    "validation_windows": model.pooled.validation_windows,
+                    "states": {
+                        station: {
+                            "log1p_columns": list(state.log1p_columns),
+                            "calendar_features": state.calendar_features,
+                            "means": state.means.tolist(),
+                            "scales": state.scales.tolist(),
+                        }
+                        for station, state in model.pooled.states.items()
+                    },
+                }
         else:
             model_path = target / "model.joblib"
             joblib_dump(model, model_path)
@@ -230,6 +250,38 @@ class ArtifactStore:
                 means=preprocessing.means,
                 scales=preprocessing.scales,
             )
+            pooled_manifest = manifest.get("pooled")
+            if pooled_manifest is None:
+                pooled = None
+            else:
+                pooled = PooledPreprocessingState(
+                    stations=tuple(pooled_manifest["stations"]),
+                    states={
+                        station: TorchPreprocessingState(
+                            feature_columns=feature_columns,
+                            log1p_columns=tuple(state.get("log1p_columns", ())),
+                            calendar_features=bool(
+                                state.get("calendar_features", False)
+                            ),
+                            means=state["means"],
+                            scales=state["scales"],
+                        )
+                        for station, state in pooled_manifest["states"].items()
+                    },
+                    target_station=str(pooled_manifest["target_station"]),
+                    training_windows={
+                        station: int(count)
+                        for station, count in pooled_manifest.get(
+                            "training_windows", {}
+                        ).items()
+                    },
+                    validation_windows={
+                        station: int(count)
+                        for station, count in pooled_manifest.get(
+                            "validation_windows", {}
+                        ).items()
+                    },
+                )
             training_history = tuple(
                 TrainingEpoch(**epoch) for epoch in manifest.get("training_history", ())
             )
@@ -239,12 +291,13 @@ class ArtifactStore:
         if not weights_path.is_file():
             raise FileNotFoundError(f"Checkpoint weights not found: {weights_path}")
 
+        station_count = pooled.station_count if pooled is not None else 0
         module = build_torch_model(
             spec,
             history=history,
             horizon=horizon,
-            feature_count=preprocessing.model_feature_count,
-            covariate_count=preprocessing.model_feature_count - 1,
+            feature_count=preprocessing.model_feature_count + station_count,
+            covariate_count=preprocessing.model_feature_count - 1 + station_count,
         )
         state = torch.load(weights_path, map_location="cpu", weights_only=True)
         module.load_state_dict(state)
@@ -258,6 +311,7 @@ class ArtifactStore:
             preprocessing=preprocessing,
             training_history=training_history,
             mixed_precision_used=bool(manifest.get("mixed_precision_used", False)),
+            pooled=pooled,
         )
 
     def archive_run(
@@ -316,6 +370,7 @@ class ArtifactStore:
                 )
                 model_relative = Path("models") / event_id
                 model_metadata = {
+                    "model_name": model_name,
                     "run_id": run_id,
                     "event_id": event_id,
                     "event_rmse": float(event_metric["rmse"]),
