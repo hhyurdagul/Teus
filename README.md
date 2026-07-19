@@ -1,5 +1,7 @@
 # Teus
 
+> Developed during my work at [Universal Software](https://uni-yaz.com).
+
 Teus provides an event-focused forecasting pipeline for continuous hourly
 discharge data. Classical scikit-learn regressors and curated Torch time-series
 models share the same peak-event selection, expanding backtests, prediction
@@ -83,31 +85,19 @@ also pin host memory, use non-blocking transfers, and select fused Adam.
 Set `progress=False` on `run_ml_experiment` or `TorchTrainingConfig` to keep
 automated runs silent.
 
-### Pooled attention model
+### Pretrained TimesFM models
 
-`attention_seq2seq_pool` uses the same attention Seq2Seq architecture while
-training one target-station checkpoint from a balanced multi-station corpus.
-At each backtest event, every station is cut off without future leakage and
-contributes the same number of its most-recent valid windows. The shortest
-eligible station determines that number, so stations with longer historical
-ranges cannot dominate training. Validation windows are balanced in the same
-way.
+`run_pretrained()` evaluates two independent zero-shot models for each station:
 
-Each station retains its own target/covariate preprocessing statistics, peak
-loss threshold, and station identity input. Saved checkpoints record the
-stations and actual optimizer/validation window counts. The `_pool` suffix is
-part of the run and checkpoint identity, so ordinary `attention_seq2seq` and
-`attention_seq2seq_pool` compete as separate models in artifacts, comparisons,
-and API champion selection.
+| Model | Historical input | Future input | History |
+| --- | --- | --- | --- |
+| `timesfm_2p5_200m` | `Debi` | none | 168 hours |
+| `timesfm_2p5_200m_xreg` | `Debi`, `Yagis` | 72 hourly `Yagis` values | 2160 hours |
 
-`main.py` runs this pooled attention variant once per target dataset alongside
-the ordinary models. To run only pooled attention:
-
-```python
-from main import run_pooled
-
-run_pooled(train_stride=4, epochs=100, backtest_count=2)
-```
+The rainfall-aware variant uses causal rainfall accumulations with TimesFM's
+in-context XReg support. It fits no persistent station model and never uses
+data from another station. Both variants use the normal run artifacts,
+checkpoint promotion, and API champion discovery.
 
 Metrics include MAE, RMSE, R², and thresholded MAPE. MAPE uses only observations
 where the actual discharge is strictly above
@@ -298,10 +288,10 @@ dataset changes, checkpoints from its old fingerprint are never used.
 
 Running `main.py` executes the four literal datasets `E13A031`, `D22A082`,
 `D22A114`, and `D13A074` at a 72-hour horizon with rainfall. It runs all three
-configured classical models, the ordinary `mlp`, `lstm`, and
-`attention_seq2seq` Torch models, plus `attention_seq2seq_pool`, for 28 runs
-total. Each run evaluates at most two events. MLP/LSTM receive 100 epochs and
-both attention variants receive 50. Main uses batch sizes 1024, 512, and 256
-for MLP, LSTM, and attention respectively; LSTM and attention use their
-64-unit, one-layer defaults. Individual failures do not stop the remaining
-runs.
+configured classical models and the `mlp`, `lstm`, and `attention_seq2seq`
+Torch models, for 24 station-specific runs total. Each run evaluates at most
+two events. MLP/LSTM receive 100 epochs and attention receives 50. Main uses
+batch sizes 1024, 512, and 256 for MLP, LSTM, and attention respectively; LSTM
+and attention use their 64-unit, one-layer defaults. Individual failures do
+not stop the remaining runs. Call `run_pretrained()` separately to execute the
+eight univariate and rainfall-aware TimesFM runs.

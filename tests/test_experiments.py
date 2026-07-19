@@ -1,3 +1,4 @@
+import inspect
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -6,15 +7,22 @@ import pytest
 from sklearn.linear_model import LinearRegression
 
 import teus.experiments.runner as experiment_runner
+import teus.experiments as experiments
+import teus.forecasting as forecasting
 from teus.detect_discharge_times import build_peak_date_ranges
 from teus.experiments import (
     FittedTorchModel,
     TorchTrainingConfig,
     run_ml_experiment,
+    run_pretrained_experiment,
     run_torch_experiment,
 )
 from teus.experiments.runner import _metric_row
-from teus.forecasting import TorchModelRegistry
+from teus.forecasting import (
+    PretrainedModelRegistry,
+    TimesFMForecaster,
+    TorchModelRegistry,
+)
 
 
 class RecordingProgress:
@@ -64,6 +72,22 @@ def overlapping_peak_frame() -> pl.DataFrame:
     )
 
 
+def xreg_event_frame() -> pl.DataFrame:
+    rows = 24 * 120
+    start = datetime(2024, 1, 1)
+    target = np.ones(rows, dtype=float)
+    target[108 * 24 + 12] = 100.0
+    rainfall = np.zeros(rows, dtype=float)
+    rainfall[108 * 24 : 108 * 24 + 24] = 5.0
+    return pl.DataFrame(
+        {
+            "Tarih": [start + timedelta(hours=index) for index in range(rows)],
+            "Debi": target,
+            "Yagis": rainfall,
+        }
+    )
+
+
 def test_metric_row_computes_mape_only_above_discharge_threshold() -> None:
     row = _metric_row(
         scope="event",
@@ -76,6 +100,16 @@ def test_metric_row_computes_mape_only_above_discharge_threshold() -> None:
     assert row["mape"] == pytest.approx(22.5)
     assert row["mape_count"] == 2
     assert row["discharge_threshold"] == 9.0
+
+
+def test_torch_experiment_public_surface_is_station_only() -> None:
+    parameters = inspect.signature(run_torch_experiment).parameters
+
+    assert "pooling" not in parameters
+    assert "station_label" not in parameters
+    assert not hasattr(experiments, "PoolingConfig")
+    assert not hasattr(experiments, "train_pooled_torch_model")
+    assert not hasattr(forecasting, "make_pooled_forecast_series")
 
 
 def test_metric_row_rejects_scope_without_extreme_discharge() -> None:
@@ -192,6 +226,196 @@ def test_multiple_events_use_expanding_training_windows() -> None:
     assert result.events["train_samples"].to_list() == [8 * 24, 12 * 24]
     assert len(result.models) == 2
     assert result.metrics.height == 3
+
+
+def test_pretrained_runner_uses_latest_event_dates_and_univariate_history() -> None:
+    created: list[TimesFMForecaster] = []
+    histories: list[np.ndarray] = []
+
+    class Backend:
+        def forecast(self, *, horizon: int, inputs: list[np.ndarray]):
+            histories.append(inputs[0].copy())
+            point = np.arange(horizon, dtype=np.float64)[None, :]
+            full = np.repeat(point[..., None], 10, axis=2)
+            return point, full
+
+    def factory(spec, *, history, horizon, feature_columns):
+        forecaster = TimesFMForecaster.from_spec(
+            spec,
+            history=history,
+            horizon=horizon,
+            feature_columns=feature_columns,
+            backend_factory=lambda *_: Backend(),
+        )
+        created.append(forecaster)
+        return forecaster
+
+    data = event_frame()
+    result = run_pretrained_experiment(
+        model=PretrainedModelRegistry().create("timesfm_2p5_200m"),
+        data=data,
+        history=168,
+        horizon=72,
+        backtest_count=1,
+        peak_quantile=0.98,
+        progress=False,
+        artifacts=None,
+        forecaster_factory=factory,
+    )
+
+    assert len(created) == 1
+    assert result.models == (created[0],)
+    assert result.events[0, "peak_time"] == datetime(2024, 1, 15, 12)
+    assert result.events[0, "train_samples"] == 0
+    assert (
+        result.predictions["Tarih"].to_list()
+        == data.filter(
+            pl.col("Tarih").is_between(
+                result.events[0, "forecast_start"],
+                result.events[0, "forecast_end"],
+                closed="both",
+            )
+        )["Tarih"].to_list()
+    )
+    assert histories[0].shape == (168,)
+    expected_history = (
+        data.filter(pl.col("Tarih") < result.events[0, "forecast_start"])
+        .tail(168)["Debi"]
+        .to_numpy()
+    )
+    np.testing.assert_array_equal(histories[0], expected_history)
+    assert result.predictions["predicted"].to_list() == list(np.arange(72, dtype=float))
+    assert {
+        "q10",
+        "q20",
+        "q30",
+        "q40",
+        "q50",
+        "q60",
+        "q70",
+        "q80",
+        "q90",
+    } <= set(result.predictions.columns)
+
+
+def test_pretrained_runner_reuses_one_loaded_forecaster_across_events() -> None:
+    factory_calls = 0
+    backend_calls = 0
+
+    class Backend:
+        def forecast(self, *, horizon: int, inputs: list[np.ndarray]):
+            nonlocal backend_calls
+            backend_calls += 1
+            point = np.ones((1, horizon))
+            return point, np.repeat(point[..., None], 10, axis=2)
+
+    def factory(spec, *, history, horizon, feature_columns):
+        nonlocal factory_calls
+        factory_calls += 1
+        return TimesFMForecaster.from_spec(
+            spec,
+            history=history,
+            horizon=horizon,
+            feature_columns=feature_columns,
+            backend_factory=lambda *_: Backend(),
+        )
+
+    result = run_pretrained_experiment(
+        model=PretrainedModelRegistry().create("timesfm_2p5_200m"),
+        data=event_frame(),
+        history=168,
+        horizon=72,
+        backtest_count=2,
+        peak_quantile=0.98,
+        progress=False,
+        artifacts=None,
+        forecaster_factory=factory,
+    )
+
+    assert factory_calls == 1
+    assert backend_calls == 2
+    assert len(result.models) == 2
+    assert result.models[0] is result.models[1]
+
+
+def test_pretrained_runner_rejects_covariates() -> None:
+    with pytest.raises(ValueError, match="requires covariate_cols"):
+        run_pretrained_experiment(
+            model=PretrainedModelRegistry().create("timesfm_2p5_200m"),
+            data=event_frame(),
+            history=168,
+            horizon=72,
+            covariate_cols=("Yagis",),
+            artifacts=None,
+        )
+
+
+def test_pretrained_xreg_runner_forwards_history_and_future_rainfall() -> None:
+    calls: list[tuple[np.ndarray, np.ndarray | None]] = []
+
+    class Backend:
+        def forecast_with_covariates(self, **kwargs):
+            point = np.ones(72, dtype=np.float64)
+            full = np.repeat(point[:, None], 10, axis=1)
+            return [point], [full]
+
+    def factory(spec, *, history, horizon, feature_columns):
+        forecaster = TimesFMForecaster.from_spec(
+            spec,
+            history=history,
+            horizon=horizon,
+            feature_columns=feature_columns,
+            backend_factory=lambda *_: Backend(),
+        )
+        original_forecast = forecaster.forecast
+
+        def record(history_values, future_covariates=None):
+            calls.append((history_values.copy(), future_covariates.copy()))
+            return original_forecast(history_values, future_covariates)
+
+        forecaster.forecast = record
+        return forecaster
+
+    result = run_pretrained_experiment(
+        model=PretrainedModelRegistry().create("timesfm_2p5_200m_xreg"),
+        data=xreg_event_frame(),
+        history=2160,
+        horizon=72,
+        backtest_count=1,
+        peak_quantile=0.99,
+        covariate_cols=("Yagis",),
+        progress=False,
+        artifacts=None,
+        forecaster_factory=factory,
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0].shape == (2160, 2)
+    assert calls[0][1].shape == (72, 1)
+    assert result.predictions.height == 72
+    assert {"q10", "q50", "q90"} <= set(result.predictions.columns)
+
+
+def test_pretrained_xreg_runner_requires_rainfall_contract() -> None:
+    with pytest.raises(ValueError, match="requires covariate_cols"):
+        run_pretrained_experiment(
+            model=PretrainedModelRegistry().create("timesfm_2p5_200m_xreg"),
+            data=xreg_event_frame(),
+            history=2160,
+            horizon=72,
+            covariate_cols=(),
+            artifacts=None,
+        )
+
+    with pytest.raises(ValueError, match="requires history=2160"):
+        run_pretrained_experiment(
+            model=PretrainedModelRegistry().create("timesfm_2p5_200m_xreg"),
+            data=xreg_event_frame(),
+            history=168,
+            horizon=72,
+            covariate_cols=("Yagis",),
+            artifacts=None,
+        )
 
 
 def test_experiment_runners_accept_only_72_hour_horizon() -> None:

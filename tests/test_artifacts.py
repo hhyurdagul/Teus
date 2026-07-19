@@ -14,11 +14,17 @@ from teus.experiments import (
     RunArtifacts,
     TorchTrainingConfig,
     run_ml_experiment,
+    run_pretrained_experiment,
     run_torch_experiment,
 )
 from teus.experiments.artifacts import fingerprint_dataframe
 from teus.experiments.torch_training import train_torch_model
-from teus.forecasting import TorchModelRegistry, make_direct_forecast_windows
+from teus.forecasting import (
+    PretrainedModelRegistry,
+    TimesFMForecaster,
+    TorchModelRegistry,
+    make_direct_forecast_windows,
+)
 
 
 def event_frame() -> pl.DataFrame:
@@ -106,6 +112,85 @@ def test_sklearn_model_round_trips_through_artifact_store(tmp_path: Path) -> Non
     assert manifest["family"] == "ml"
     assert manifest["model_name"] == "LinearRegression"
     np.testing.assert_allclose(loaded.predict([[3.0]]), model.predict([[3.0]]))
+
+
+def test_pretrained_checkpoint_round_trips_as_a_lightweight_reference(
+    tmp_path: Path,
+) -> None:
+    spec = PretrainedModelRegistry().create(
+        "timesfm_2p5_200m",
+        revision="release",
+        cache_dir="/cache/timesfm",
+        local_files_only=True,
+    )
+    model = TimesFMForecaster.from_spec(
+        spec,
+        history=168,
+        horizon=72,
+        feature_columns=("Debi",),
+        backend_factory=lambda *_: pytest.fail("backend must remain lazy"),
+    )
+    store = ArtifactStore(
+        ArtifactConfig(
+            runs_dir=tmp_path / "runs",
+            checkpoints_dir=tmp_path / "checkpoints",
+        )
+    )
+    model_dir = tmp_path / "pretrained-model"
+
+    manifest = store.write_model(model, model_dir)
+    loaded = store.load_checkpoint(model_dir)
+
+    assert {path.name for path in model_dir.iterdir()} == {"manifest.json"}
+    assert manifest == {
+        "format_version": 1,
+        "family": "pretrained",
+        "model_name": "timesfm_2p5_200m",
+        "history": 168,
+        "horizon": 72,
+        "feature_columns": ["Debi"],
+        "pretrained": {
+            "name": "timesfm_2p5_200m",
+            "model_id": "google/timesfm-2.5-200m-pytorch",
+            "revision": "release",
+            "cache_dir": "/cache/timesfm",
+            "local_files_only": True,
+            "torch_compile": False,
+            "normalize_inputs": False,
+            "infer_is_positive": True,
+            "fix_quantile_crossing": True,
+            "neural_context": 168,
+            "xreg_mode": None,
+            "xreg_ridge": 1e-3,
+            "xreg_force_on_cpu": True,
+            "rainfall_windows": (3, 6, 12, 24, 48),
+        },
+    }
+    assert isinstance(loaded, TimesFMForecaster)
+    assert loaded.spec == spec
+    assert loaded.history == 168
+    assert loaded.horizon == 72
+    assert loaded.feature_columns == ("Debi",)
+    assert loaded._backend is None
+
+
+def test_pretrained_checkpoint_rejects_malformed_manifest(tmp_path: Path) -> None:
+    model_dir = tmp_path / "broken-pretrained"
+    model_dir.mkdir()
+    (model_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "family": "pretrained",
+                "model_name": "timesfm_2p5_200m",
+                "history": 168,
+                "horizon": 72,
+                "feature_columns": ["Debi"],
+            }
+        )
+    )
+
+    with pytest.raises(ValueError, match="Malformed pretrained checkpoint"):
+        ArtifactStore().load_checkpoint(model_dir)
 
 
 def test_torch_model_round_trips_with_scaler_and_registry_metadata(
@@ -371,6 +456,118 @@ def test_torch_runner_archives_complete_successful_run(tmp_path: Path) -> None:
         run_dir / "models" / manifest["events"][0]["event_id"]
     )
     assert isinstance(loaded, FittedTorchModel)
+
+
+def test_pretrained_runner_archives_quantiles_without_copying_weights(
+    tmp_path: Path,
+) -> None:
+    config = ArtifactConfig(
+        runs_dir=tmp_path / "runs",
+        checkpoints_dir=tmp_path / "checkpoints",
+        dataset_label="D08A084",
+    )
+
+    class Backend:
+        def forecast(self, *, horizon: int, inputs: list[np.ndarray]):
+            point = np.repeat(inputs[0][-1], horizon)[None, :]
+            full = np.repeat(point[..., None], 10, axis=2)
+            return point, full
+
+    def factory(spec, *, history, horizon, feature_columns):
+        return TimesFMForecaster.from_spec(
+            spec,
+            history=history,
+            horizon=horizon,
+            feature_columns=feature_columns,
+            backend_factory=lambda *_: Backend(),
+        )
+
+    result = run_pretrained_experiment(
+        model=PretrainedModelRegistry().create("timesfm_2p5_200m"),
+        data=event_frame(),
+        history=168,
+        horizon=72,
+        backtest_count=1,
+        peak_quantile=0.98,
+        progress=False,
+        artifacts=config,
+        forecaster_factory=factory,
+    )
+
+    assert result.artifacts is not None
+    run_dir = result.artifacts.run_dir
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    event_id = manifest["events"][0]["event_id"]
+    model_dir = run_dir / "models" / event_id
+    checkpoint = result.artifacts.promoted_checkpoints[0]
+    assert manifest["family"] == "pretrained"
+    assert manifest["model_name"] == "timesfm_2p5_200m"
+    assert manifest["input_contract"] == {
+        "input_mode": "univariate",
+        "target_column": "Debi",
+        "required_covariates": [],
+        "feature_columns": ["Debi"],
+    }
+    assert {path.name for path in model_dir.iterdir()} == {"manifest.json"}
+    assert not {
+        path.suffix
+        for root in (run_dir, checkpoint)
+        for path in root.rglob("*")
+        if path.is_file()
+    } & {".pt", ".safetensors", ".joblib"}
+    predictions = pl.read_parquet(run_dir / "predictions.parquet")
+    assert {
+        "q10",
+        "q20",
+        "q30",
+        "q40",
+        "q50",
+        "q60",
+        "q70",
+        "q80",
+        "q90",
+    } <= set(predictions.columns)
+    report = (run_dir / "report.html").read_text()
+    assert "timesfm_2p5_200m" in report
+    assert "q10" in report
+    assert "q90" in report
+    assert "univariate" in report
+    assert "Training history" not in report
+    comparison = pl.read_parquet(checkpoint.parent / "comparison.parquet")
+    assert set(comparison["family"]) == {"pretrained"}
+    dashboard = (config.checkpoints_dir / "index.html").read_text()
+    assert "timesfm_2p5_200m" in dashboard
+    assert isinstance(
+        ArtifactStore(config).load_checkpoint(checkpoint), TimesFMForecaster
+    )
+
+
+def test_pretrained_xreg_checkpoint_round_trip_preserves_input_contract(
+    tmp_path: Path,
+) -> None:
+    config = ArtifactConfig(
+        runs_dir=tmp_path / "runs",
+        checkpoints_dir=tmp_path / "checkpoints",
+    )
+    spec = PretrainedModelRegistry().create("timesfm_2p5_200m_xreg")
+    forecaster = TimesFMForecaster.from_spec(
+        spec,
+        history=2160,
+        horizon=72,
+        feature_columns=("Debi", "Yagis"),
+    )
+    checkpoint = tmp_path / "xreg-checkpoint"
+
+    manifest = ArtifactStore(config).write_model(forecaster, checkpoint)
+    loaded = ArtifactStore(config).load_checkpoint(checkpoint)
+
+    assert manifest["model_name"] == "timesfm_2p5_200m_xreg"
+    assert manifest["feature_columns"] == ["Debi", "Yagis"]
+    assert isinstance(loaded, TimesFMForecaster)
+    assert loaded.history == 2160
+    assert loaded.feature_columns == ("Debi", "Yagis")
+    assert loaded.spec.required_covariates == ("Yagis",)
+    assert loaded.spec.neural_context == 168
 
 
 def test_best_checkpoints_use_strict_rmse_and_merge_model_families(

@@ -4,27 +4,33 @@ from .autoregressive import recursive_forecast
 from .data import (
     AutoregressiveWindows,
     DirectForecastWindows,
-    PooledForecastSeries,
-    StationSeries,
     make_autoregressive_windows,
     make_direct_forecast_windows,
-    make_pooled_forecast_series,
     validate_time_series,
 )
 from .registry import DatasetRegistry
 from .model_registry import TorchModelRegistry, TorchModelSpec
+from .pretrained import (
+    PretrainedModelRegistry,
+    TimesFMForecaster,
+    TimesFMForecast,
+    TimesFMModelSpec,
+    build_rainfall_covariates,
+)
 
 __all__ = [
     "AutoregressiveWindows",
     "DatasetRegistry",
     "DirectForecastWindows",
-    "PooledForecastSeries",
-    "StationSeries",
+    "PretrainedModelRegistry",
+    "TimesFMForecaster",
+    "TimesFMForecast",
+    "TimesFMModelSpec",
     "TorchModelRegistry",
     "TorchModelSpec",
+    "build_rainfall_covariates",
     "make_autoregressive_windows",
     "make_direct_forecast_windows",
-    "make_pooled_forecast_series",
     "recursive_forecast",
     "validate_time_series",
 ]

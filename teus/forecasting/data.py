@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from typing import Mapping, Sequence
+from datetime import timedelta
+from typing import Sequence
 
 import numpy as np
 import polars as pl
@@ -29,96 +28,6 @@ class DirectForecastWindows:
     targets: np.ndarray
     target_times: np.ndarray
     feature_columns: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class StationSeries:
-    """One station's chronological raw values kept as arrays, not windows."""
-
-    values: np.ndarray
-    times: np.ndarray
-
-    def window_count(self, history: int, horizon: int) -> int:
-        return self.values.shape[0] - history - horizon + 1
-
-
-@dataclass(frozen=True)
-class PooledForecastSeries:
-    """Pre-cutoff series for every pooled station, in stable sorted order.
-
-    Windows are derived lazily from the series so pooled stride-1 training
-    never materializes the full window tensor.
-    """
-
-    stations: tuple[str, ...]
-    series: dict[str, StationSeries]
-    history: int
-    horizon: int
-    feature_columns: tuple[str, ...]
-
-
-def make_pooled_forecast_series(
-    frames: Mapping[str, pl.DataFrame],
-    history: int,
-    horizon: int,
-    *,
-    cutoff: datetime,
-    time_col: str = "Tarih",
-    target_col: str = "Debi",
-    covariate_cols: Sequence[str] = ("Yagis",),
-    validate: bool = False,
-) -> PooledForecastSeries:
-    """Collect every station's raw series strictly before ``cutoff``.
-
-    Filtering each station at the cutoff is the no-leakage guarantee: no
-    training window can contain rows at or after the evaluated forecast
-    origin. Stations too short to yield a single window are skipped with a
-    warning so heterogeneous station coverage never aborts a backtest.
-    """
-
-    if history < 1 or horizon < 1:
-        raise ValueError("history and horizon must be at least 1.")
-    if not frames:
-        raise ValueError("frames must contain at least one station.")
-    feature_columns = _column_contract(time_col, target_col, covariate_cols)
-    minimum_rows = history + horizon
-    stations: list[str] = []
-    series: dict[str, StationSeries] = {}
-    for station in sorted(frames):
-        frame = frames[station]
-        if validate:
-            validate_time_series(
-                frame,
-                time_col=time_col,
-                target_col=target_col,
-                covariate_cols=covariate_cols,
-            )
-        filtered = frame.filter(pl.col(time_col) < cutoff)
-        if filtered.height < minimum_rows:
-            warnings.warn(
-                f"Skipping station {station!r} for this event's pooled training: "
-                f"only {filtered.height} rows exist before the {cutoff} forecast "
-                f"origin (need at least {minimum_rows}). The evaluated station "
-                "still runs; later events include this station automatically.",
-                stacklevel=2,
-            )
-            continue
-        stations.append(station)
-        series[station] = StationSeries(
-            values=np.asarray(
-                filtered.select(feature_columns).to_numpy(), dtype=np.float64
-            ),
-            times=filtered[time_col].to_numpy(),
-        )
-    if not stations:
-        raise ValueError(f"No station has enough rows before {cutoff}.")
-    return PooledForecastSeries(
-        stations=tuple(stations),
-        series=series,
-        history=history,
-        horizon=horizon,
-        feature_columns=feature_columns,
-    )
 
 
 def _column_contract(

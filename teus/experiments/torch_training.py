@@ -2,29 +2,23 @@ from __future__ import annotations
 
 import copy
 import math
-import warnings
-from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Dataset, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset
 from tqdm.auto import tqdm
 
-from teus.forecasting.data import DirectForecastWindows, PooledForecastSeries
+from teus.forecasting.data import DirectForecastWindows
 from teus.forecasting.model_registry import TorchModelSpec
 from teus.forecasting.torch_models import build_torch_model
 
 from .torch_preprocessing import (
-    PooledPreprocessingState,
     TorchPreprocessingState,
-    append_station_onehot,
     fit_preprocessing,
-    fit_series_preprocessing,
     inverse_target,
     transform_forecast_inputs,
-    transform_series,
     transform_windows,
 )
 
@@ -151,7 +145,6 @@ class FittedTorchModel:
     preprocessing: TorchPreprocessingState | None = None
     training_history: tuple[TrainingEpoch, ...] = ()
     mixed_precision_used: bool = False
-    pooled: PooledPreprocessingState | None = None
 
     def __post_init__(self) -> None:
         if self.history < 1 or self.horizon < 1:
@@ -181,15 +174,6 @@ class FittedTorchModel:
             or not np.array_equal(self.stats.scales, preprocessing.scales)
         ):
             raise ValueError("Scaling statistics must match preprocessing.")
-        if self.pooled is not None:
-            if self.pooled.target_state.feature_columns != feature_columns:
-                raise ValueError(
-                    "Pooled target-station columns must match feature_columns."
-                )
-            if not np.array_equal(self.pooled.target_state.means, preprocessing.means):
-                raise ValueError(
-                    "Pooled target-station scaling must match preprocessing."
-                )
         self.module.cpu().eval()
 
     def forecast(
@@ -239,18 +223,6 @@ class FittedTorchModel:
             future_times=future_times,
             state=self.preprocessing,
         )
-        if self.pooled is not None:
-            station_index = self.pooled.station_index(self.pooled.target_station)
-            scaled_history = append_station_onehot(
-                scaled_history,
-                station_index=station_index,
-                station_count=self.pooled.station_count,
-            )
-            scaled_covariates = append_station_onehot(
-                scaled_covariates,
-                station_index=station_index,
-                station_count=self.pooled.station_count,
-            )
         with torch.no_grad():
             output = self.module(
                 torch.as_tensor(scaled_history[None], dtype=torch.float32),
@@ -391,8 +363,7 @@ def weighted_mse(
     """Return element-wise MSE with extra weight above a raw target threshold.
 
     ``peak_threshold`` may be a scalar shared by the whole batch or a
-    one-dimensional per-sample tensor (pooled training uses each station's
-    own threshold).
+    one-dimensional per-sample tensor.
     """
 
     if output.shape != target.shape or raw_targets.shape != target.shape:
@@ -716,277 +687,4 @@ def train_torch_model(
         preprocessing=preprocessing,
         training_history=tuple(training_history),
         mixed_precision_used=amp_enabled,
-    )
-
-
-class PooledWindowDataset(Dataset):
-    """Lazy stride-1 windows over transformed multi-station series tensors.
-
-    Stores each station's transformed series once (station one-hot already
-    appended) and slices windows on demand, so pooled training never
-    materializes the full window tensor.
-    """
-
-    def __init__(
-        self,
-        *,
-        series: tuple[torch.Tensor, ...],
-        raw_targets: tuple[torch.Tensor, ...],
-        thresholds: tuple[torch.Tensor, ...],
-        entries: np.ndarray,
-        history: int,
-        horizon: int,
-    ) -> None:
-        if entries.ndim != 2 or entries.shape[1] != 2:
-            raise ValueError("entries must be an (N, 2) station/offset array.")
-        self._series = series
-        self._raw_targets = raw_targets
-        self._thresholds = thresholds
-        self._entries = entries
-        self._history = history
-        self._horizon = horizon
-
-    def __len__(self) -> int:
-        return self._entries.shape[0]
-
-    def __getitem__(
-        self, index: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        station, offset = self._entries[index]
-        series = self._series[station]
-        history_end = offset + self._history
-        future_end = history_end + self._horizon
-        return (
-            series[offset:history_end],
-            series[history_end:future_end, 1:],
-            series[history_end:future_end, 0],
-            self._raw_targets[station][history_end:future_end],
-            self._thresholds[station],
-        )
-
-
-def _balanced_pooled_splits(
-    splits: Mapping[str, tuple[np.ndarray, np.ndarray]],
-    *,
-    train_stride: int,
-    max_windows_per_station: int | None,
-) -> dict[str, tuple[np.ndarray, np.ndarray]]:
-    """Select equally sized recent train/validation windows for each station."""
-
-    if not splits:
-        raise ValueError("splits must contain at least one station.")
-    if train_stride < 1:
-        raise ValueError("train_stride must be at least 1.")
-    if max_windows_per_station is not None and max_windows_per_station < 1:
-        raise ValueError("max_windows_per_station must be at least 1.")
-
-    candidates: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for station, (train_indices, validation_indices) in splits.items():
-        selected_train = np.asarray(train_indices, dtype=np.int64)[::train_stride]
-        if max_windows_per_station is not None:
-            selected_train = selected_train[-max_windows_per_station:]
-        selected_validation = np.asarray(validation_indices, dtype=np.int64)[
-            ::train_stride
-        ]
-        if not selected_train.size or not selected_validation.size:
-            raise ValueError(
-                f"Station {station!r} has no windows after pooled subsampling."
-            )
-        candidates[station] = (selected_train, selected_validation)
-
-    train_count = min(indices[0].size for indices in candidates.values())
-    validation_count = min(indices[1].size for indices in candidates.values())
-    return {
-        station: (
-            train_indices[-train_count:],
-            validation_indices[-validation_count:],
-        )
-        for station, (train_indices, validation_indices) in candidates.items()
-    }
-
-
-def train_pooled_torch_model(
-    *,
-    spec: TorchModelSpec,
-    pooled: PooledForecastSeries,
-    training: TorchTrainingConfig,
-    target_station: str,
-    train_stride: int = 1,
-    max_windows_per_station: int | None = None,
-) -> FittedTorchModel:
-    """Fit one global model on every pooled station's pre-cutoff windows.
-
-    Each station keeps its own log1p + z-score statistics and peak-loss
-    threshold; a station one-hot appended to every input identifies the
-    series. The returned model forecasts ``target_station`` only.
-    """
-
-    if target_station not in pooled.stations:
-        raise ValueError(
-            f"target_station {target_station!r} is not among the pooled stations."
-        )
-    if train_stride < 1:
-        raise ValueError("train_stride must be at least 1.")
-    if max_windows_per_station is not None and max_windows_per_station < 1:
-        raise ValueError("max_windows_per_station must be at least 1.")
-
-    history = pooled.history
-    horizon = pooled.horizon
-    log1p_columns = _training_log1p_columns(pooled.feature_columns, training)
-
-    splits: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for station in pooled.stations:
-        window_count = pooled.series[station].window_count(history, horizon)
-        try:
-            splits[station] = split_direct_windows(
-                sample_count=window_count,
-                horizon=horizon,
-                validation_fraction=training.validation_fraction,
-            )
-        except ValueError:
-            if station == target_station:
-                raise
-            warnings.warn(
-                f"Skipping station {station!r} for this event's pooled training: "
-                "not enough pre-cutoff windows for a purged train/validation "
-                "split. The evaluated station still runs.",
-                stacklevel=2,
-            )
-    stations = tuple(station for station in pooled.stations if station in splits)
-    selected_splits = _balanced_pooled_splits(
-        {station: splits[station] for station in stations},
-        train_stride=train_stride,
-        max_windows_per_station=max_windows_per_station,
-    )
-
-    states: dict[str, TorchPreprocessingState] = {}
-    series_tensors: list[torch.Tensor] = []
-    raw_target_tensors: list[torch.Tensor] = []
-    threshold_tensors: list[torch.Tensor] = []
-    train_entries: list[np.ndarray] = []
-    validation_entries: list[np.ndarray] = []
-    for station_index, station in enumerate(stations):
-        station_series = pooled.series[station]
-        train_indices, validation_indices = splits[station]
-        selected_train, selected_validation = selected_splits[station]
-        state = fit_series_preprocessing(
-            station_series.values,
-            station_series.times,
-            row_count=history + train_indices.size,
-            feature_columns=pooled.feature_columns,
-            log1p_columns=log1p_columns,
-            calendar_features=training.calendar_features,
-        )
-        states[station] = state
-        transformed = transform_series(
-            station_series.values, station_series.times, state
-        )
-        transformed = append_station_onehot(
-            transformed.astype(np.float32),
-            station_index=station_index,
-            station_count=len(stations),
-        )
-        series_tensors.append(torch.as_tensor(transformed))
-        raw_target_tensors.append(
-            torch.as_tensor(station_series.values[:, 0], dtype=torch.float32)
-        )
-        train_target_rows = station_series.values[
-            history : history + train_indices.size + horizon - 1, 0
-        ]
-        threshold_tensors.append(
-            torch.as_tensor(
-                float(np.quantile(train_target_rows, training.peak_loss_quantile)),
-                dtype=torch.float32,
-            )
-        )
-        train_entries.append(
-            np.column_stack(
-                (np.full(selected_train.size, station_index), selected_train)
-            )
-        )
-        validation_entries.append(
-            np.column_stack(
-                (
-                    np.full(selected_validation.size, station_index),
-                    selected_validation,
-                )
-            )
-        )
-
-    target_state = states[target_station]
-    pooled_state = PooledPreprocessingState(
-        stations=stations,
-        states=states,
-        target_station=target_station,
-        training_windows={
-            station: int(selected_splits[station][0].size) for station in stations
-        },
-        validation_windows={
-            station: int(selected_splits[station][1].size) for station in stations
-        },
-    )
-    device = resolve_device(training.device)
-    cuda_options = _cuda_training_options(device)
-    torch.manual_seed(training.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(training.seed)
-    model = build_torch_model(
-        spec,
-        history=history,
-        horizon=horizon,
-        feature_count=target_state.model_feature_count + len(stations),
-        covariate_count=target_state.model_feature_count - 1 + len(stations),
-    ).to(device)
-
-    dataset_arguments = {
-        "series": tuple(series_tensors),
-        "raw_targets": tuple(raw_target_tensors),
-        "thresholds": tuple(threshold_tensors),
-        "history": history,
-        "horizon": horizon,
-    }
-    generator = torch.Generator().manual_seed(training.seed)
-    loader = DataLoader(
-        PooledWindowDataset(
-            entries=np.vstack(train_entries).astype(np.int64), **dataset_arguments
-        ),
-        batch_size=training.batch_size,
-        shuffle=True,
-        generator=generator,
-        pin_memory=cuda_options["pin_memory"],
-    )
-    validation_loader = DataLoader(
-        PooledWindowDataset(
-            entries=np.vstack(validation_entries).astype(np.int64),
-            **dataset_arguments,
-        ),
-        batch_size=training.batch_size,
-        shuffle=False,
-        pin_memory=cuda_options["pin_memory"],
-    )
-    training_history, amp_enabled = _optimize_model(
-        model=model,
-        spec=spec,
-        training=training,
-        horizon=horizon,
-        device=device,
-        cuda_options=cuda_options,
-        loader=loader,
-        validation_loader=validation_loader,
-    )
-    model.cpu().eval()
-    return FittedTorchModel(
-        module=model,
-        spec=spec,
-        stats=StandardizationStats(
-            means=target_state.means,
-            scales=target_state.scales,
-        ),
-        history=history,
-        horizon=horizon,
-        feature_columns=pooled.feature_columns,
-        preprocessing=target_state,
-        training_history=tuple(training_history),
-        mixed_precision_used=amp_enabled,
-        pooled=pooled_state,
     )

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from teus.experiments.artifacts import ArtifactConfig, ArtifactStore
-from teus.forecasting import recursive_forecast
+from teus.forecasting import TimesFMForecast, recursive_forecast
 
 from .catalog import Champion, ChampionCatalog, ModelUnavailableError
 
@@ -42,9 +42,7 @@ class ForecastService:
         checkpoint_loader: Callable[[Path], object] | None = None,
     ) -> None:
         self.catalog = catalog
-        store = ArtifactStore(
-            ArtifactConfig(checkpoints_dir=catalog.checkpoints_dir)
-        )
+        store = ArtifactStore(ArtifactConfig(checkpoints_dir=catalog.checkpoints_dir))
         self._checkpoint_loader = checkpoint_loader or store.load_checkpoint
         self._lock = threading.RLock()
         self._loaded: dict[Path, object] = {}
@@ -93,10 +91,9 @@ class ForecastService:
                 )
             selected_future = tuple(future_covariates)
             self._validate_continuity(selected_future, scope="future covariates")
-            if (
-                selected_future[0].timestamp
-                != selected_history[-1].timestamp + timedelta(hours=1)
-            ):
+            if selected_future[0].timestamp != selected_history[
+                -1
+            ].timestamp + timedelta(hours=1):
                 raise ForecastInputError(
                     "Future covariates must begin one hour after history."
                 )
@@ -157,6 +154,11 @@ class ForecastService:
                 ),
                 future_times=np.asarray(future_times),
             )
+        elif active_champion.family == "pretrained":
+            forecast = model.forecast(history_values, future_values)
+            if not isinstance(forecast, TimesFMForecast):
+                raise RuntimeError("Pretrained model did not return a TimesFMForecast.")
+            predicted = forecast.point
         else:
             raise ModelUnavailableError(
                 f"Unsupported checkpoint family {active_champion.family!r}."
@@ -209,10 +211,7 @@ class ForecastService:
         history = tuple(
             SeriesRecord(
                 timestamp=row[time_column],
-                values={
-                    column: float(row[column])
-                    for column in history_fields
-                },
+                values={column: float(row[column]) for column in history_fields},
             )
             for row in data.tail(champion.history).iter_rows(named=True)
         )
@@ -237,7 +236,10 @@ class ForecastService:
         )
         with self._lock:
             active = self._active.get(key)
-            if active is not None and active[0].checkpoint_path == champion.checkpoint_path:
+            if (
+                active is not None
+                and active[0].checkpoint_path == champion.checkpoint_path
+            ):
                 return active[1], active[0]
             try:
                 model = self._loaded.get(champion.checkpoint_path)
@@ -262,9 +264,12 @@ class ForecastService:
             if not callable(getattr(model, "predict", None)):
                 raise TypeError("ML checkpoint does not provide predict().")
             return
-        if champion.family == "torch":
+        if champion.family in {"torch", "pretrained"}:
             if not callable(getattr(model, "forecast", None)):
-                raise TypeError("Torch checkpoint does not provide forecast().")
+                raise TypeError(
+                    f"{champion.family.capitalize()} checkpoint does not provide "
+                    "forecast()."
+                )
             for name, expected in (
                 ("history", champion.history),
                 ("horizon", champion.horizon),
@@ -272,7 +277,8 @@ class ForecastService:
             ):
                 if getattr(model, name, expected) != expected:
                     raise ValueError(
-                        f"Torch checkpoint {name} does not match its manifest."
+                        f"{champion.family.capitalize()} checkpoint {name} does "
+                        "not match its manifest."
                     )
             return
         raise ValueError(f"Unknown checkpoint family {champion.family!r}.")
@@ -304,12 +310,12 @@ class ForecastService:
                 raise ForecastInputError(
                     f"{scope.capitalize()} values must be finite numbers."
                 )
+            if "Yagis" in record.values and float(record.values["Yagis"]) < 0:
+                raise ForecastInputError("Rainfall values must be non-negative.")
         return expected_fields
 
     @staticmethod
-    def _validate_continuity(
-        records: Sequence[SeriesRecord], *, scope: str
-    ) -> None:
+    def _validate_continuity(records: Sequence[SeriesRecord], *, scope: str) -> None:
         if any(
             current.timestamp - previous.timestamp != timedelta(hours=1)
             for previous, current in zip(records, records[1:], strict=False)

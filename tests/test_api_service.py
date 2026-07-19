@@ -15,8 +15,12 @@ from teus.api.service import (
     ForecastService,
     SeriesRecord,
 )
-from teus.experiments.artifacts import ArtifactConfig, ArtifactStore, fingerprint_dataframe
-from teus.forecasting import DatasetRegistry
+from teus.experiments.artifacts import (
+    ArtifactConfig,
+    ArtifactStore,
+    fingerprint_dataframe,
+)
+from teus.forecasting import DatasetRegistry, TimesFMForecast
 
 
 def _setup_ml_checkpoint(
@@ -139,13 +143,159 @@ def test_service_dispatches_torch_checkpoint_with_calendar_timestamps(
             return np.arange(72, dtype=float)
 
     model = FakeTorchModel()
-    result = ForecastService(
-        catalog, checkpoint_loader=lambda _: model
-    ).forecast("station", history=_history())
+    result = ForecastService(catalog, checkpoint_loader=lambda _: model).forecast(
+        "station", history=_history()
+    )
 
     assert result.predictions[:3] == (0.0, 1.0, 2.0)
     assert model.history_times[-1] == datetime(2024, 3, 1, 3)
     assert model.future_times[0] == datetime(2024, 3, 1, 4)
+
+
+def test_service_dispatches_and_caches_pretrained_checkpoint(
+    tmp_path: Path,
+) -> None:
+    catalog, checkpoint = _setup_ml_checkpoint(tmp_path)
+    manifest_path = checkpoint / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["family"] = "pretrained"
+    manifest["model_name"] = "timesfm_2p5_200m"
+    manifest_path.write_text(json.dumps(manifest))
+
+    class FakePretrainedModel:
+        history = 4
+        horizon = 72
+        feature_columns = ("Debi",)
+
+        def __init__(self) -> None:
+            self.histories: list[np.ndarray] = []
+
+        def forecast(
+            self,
+            history_values: np.ndarray,
+            future_covariates: np.ndarray | None = None,
+        ) -> TimesFMForecast:
+            assert future_covariates is None
+            self.histories.append(history_values.copy())
+            point = np.arange(72, dtype=np.float64)
+            return TimesFMForecast(
+                point=point,
+                quantiles=np.repeat(point[:, None], 9, axis=1),
+            )
+
+    model = FakePretrainedModel()
+    load_count = 0
+
+    def load(_: Path) -> FakePretrainedModel:
+        nonlocal load_count
+        load_count += 1
+        return model
+
+    service = ForecastService(catalog, checkpoint_loader=load)
+
+    first = service.forecast("station", history=_history())
+    second = service.forecast("station", history=_history())
+
+    assert load_count == 1
+    assert len(model.histories) == 2
+    assert model.histories[0].shape == (4, 1)
+    np.testing.assert_array_equal(model.histories[0][:, 0], [1.0, 2.0, 3.0, 4.0])
+    assert first.predictions[:3] == (0.0, 1.0, 2.0)
+    assert second.predictions == first.predictions
+    assert first.timestamps[0] == datetime(2024, 3, 1, 4)
+    assert first.timestamps[-1] == datetime(2024, 3, 4, 3)
+
+
+def test_service_forwards_future_rainfall_to_pretrained_xreg(
+    tmp_path: Path,
+) -> None:
+    catalog, checkpoint = _setup_ml_checkpoint(tmp_path)
+    manifest_path = checkpoint / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(
+        {
+            "family": "pretrained",
+            "model_name": "timesfm_2p5_200m_xreg",
+            "input_contract": {
+                "input_mode": "multivariate",
+                "target_column": "Debi",
+                "required_covariates": ["Yagis"],
+                "feature_columns": ["Debi", "Yagis"],
+            },
+        }
+    )
+    manifest_path.write_text(json.dumps(manifest))
+
+    class FakeXRegModel:
+        history = 4
+        horizon = 72
+        feature_columns = ("Debi", "Yagis")
+
+        def __init__(self) -> None:
+            self.history_values: np.ndarray | None = None
+            self.future_values: np.ndarray | None = None
+
+        def forecast(
+            self,
+            history_values: np.ndarray,
+            future_covariates: np.ndarray | None = None,
+        ) -> TimesFMForecast:
+            self.history_values = history_values.copy()
+            self.future_values = future_covariates.copy()
+            point = np.arange(72, dtype=np.float64)
+            return TimesFMForecast(
+                point=point,
+                quantiles=np.repeat(point[:, None], 9, axis=1),
+            )
+
+    start = datetime(2024, 3, 1)
+    history = [
+        SeriesRecord(
+            timestamp=start + timedelta(hours=index),
+            values={"Debi": float(index + 1), "Yagis": float(index)},
+        )
+        for index in range(4)
+    ]
+    future = [
+        SeriesRecord(
+            timestamp=start + timedelta(hours=4 + index),
+            values={"Yagis": float(index % 5)},
+        )
+        for index in range(72)
+    ]
+    model = FakeXRegModel()
+
+    result = ForecastService(catalog, checkpoint_loader=lambda _: model).forecast(
+        "station", history=history, future_covariates=future
+    )
+
+    assert result.predictions[:3] == (0.0, 1.0, 2.0)
+    assert model.history_values.shape == (4, 2)
+    assert model.future_values.shape == (72, 1)
+    np.testing.assert_array_equal(
+        model.future_values[:, 0], [index % 5 for index in range(72)]
+    )
+
+
+def test_service_rejects_negative_rainfall_before_model_execution(
+    tmp_path: Path,
+) -> None:
+    catalog, _ = _setup_ml_checkpoint(tmp_path)
+    history = _history()
+    history[0] = SeriesRecord(
+        timestamp=history[0].timestamp,
+        values={"Debi": history[0].values["Debi"], "Yagis": -1.0},
+    )
+    for index in range(1, len(history)):
+        history[index] = SeriesRecord(
+            timestamp=history[index].timestamp,
+            values={"Debi": history[index].values["Debi"], "Yagis": 0.0},
+        )
+
+    with pytest.raises(
+        ForecastInputError, match="Rainfall values must be non-negative"
+    ):
+        ForecastService(catalog).forecast("station", history=history)
 
 
 def test_service_forecasts_from_latest_registered_history(tmp_path: Path) -> None:
@@ -169,7 +319,9 @@ def test_service_rejects_non_hourly_history(tmp_path: Path) -> None:
         ForecastService(catalog).forecast("station", history=history)
 
 
-def test_service_reports_unknown_dataset_before_field_validation(tmp_path: Path) -> None:
+def test_service_reports_unknown_dataset_before_field_validation(
+    tmp_path: Path,
+) -> None:
     catalog, _ = _setup_ml_checkpoint(tmp_path)
 
     with pytest.raises(KeyError, match="Unknown dataset"):

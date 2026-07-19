@@ -12,12 +12,11 @@ __all__ = [
     "ArtifactStore",
     "ExperimentResult",
     "FittedTorchModel",
-    "PoolingConfig",
     "RunArtifacts",
     "TorchTrainingConfig",
     "run_ml_experiment",
+    "run_pretrained_experiment",
     "run_torch_experiment",
-    "train_pooled_torch_model",
 ]
 
 _EXPORT_MODULES = {
@@ -25,12 +24,11 @@ _EXPORT_MODULES = {
     "ArtifactStore": ".artifacts",
     "RunArtifacts": ".artifacts",
     "ExperimentResult": ".runner",
-    "PoolingConfig": ".runner",
     "run_ml_experiment": ".runner",
+    "run_pretrained_experiment": ".runner",
     "run_torch_experiment": ".runner",
     "FittedTorchModel": ".torch_training",
     "TorchTrainingConfig": ".torch_training",
-    "train_pooled_torch_model": ".torch_training",
 }
 
 
@@ -38,7 +36,9 @@ def __getattr__(name: str) -> Any:
     try:
         module_name = _EXPORT_MODULES[name]
     except KeyError as error:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from error
+        raise AttributeError(
+            f"module {__name__!r} has no attribute {name!r}"
+        ) from error
     value = getattr(import_module(module_name, __name__), name)
     globals()[name] = value
     return value

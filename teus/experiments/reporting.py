@@ -89,9 +89,18 @@ def write_run_report(
         event_metrics = metrics.filter(
             (pl.col("scope") == "event") & (pl.col("backtest_id") == backtest_id)
         )
+        quantile_columns = [
+            column for column in predictions.columns if column.startswith("q")
+        ]
         event_predictions = predictions.filter(
             pl.col("backtest_id") == backtest_id
-        ).select(time_col, "step", "actual", "predicted")
+        ).select(
+            time_col,
+            "step",
+            "actual",
+            "predicted",
+            *quantile_columns,
+        )
         training_section = ""
         if event.get("training_plot"):
             training_section = f"""
